@@ -6,6 +6,7 @@ import {
   openMobileFileById,
   getFrontend,
   getActiveTab,
+  getAllTabs,
   expandDocTree,
   fetchSyncPost,
   confirm as siyuanConfirm,
@@ -46,6 +47,7 @@ import { configureAccountAI, closeAccountAI } from '@/services/accountAI';
 import { createSettingsDraft } from '@/utils/settingsDraft';
 import { createAISettingsView } from '@/components/aiSettingsView';
 import { setRefreshButton } from '@/utils/settingsRefreshButton';
+import { activateRuntimeTab, getDocumentRootId, selectDocumentTab, selectThingsTab, type RuntimeTab } from '@/utils/tabNavigation';
 import { resetAiChat, type AIComposerContext } from "@/stores/aiChat";
 
 const STORAGE_NAME = "things-config";
@@ -108,6 +110,11 @@ export default class ThingsPlugin extends Plugin {
   private currentThingsView: ViewType = "today";
   private currentThingsViewId: string | undefined = undefined;
   private sidebarFollowRevision = 0;
+  private dockNavigationRevision = 0;
+  private dockNavigationTimer: number | null = null;
+  private tabActivationDepth = 0;
+  private lastDocumentTabId: string | undefined;
+  private lastDocumentId: string | undefined;
   private githubUpdatePromise: Promise<void> | null = null;
   private githubUpdateDiagnostics: GitHubRequestDiagnostic[] = [];
   private githubDiagnosticSiYuanVersion = '未读取';
@@ -202,7 +209,7 @@ export default class ThingsPlugin extends Plugin {
 
   private handleStorageFocus = async () => {
     if (this.unloaded || this.syncInProgress || this.storageRefreshBusy ||
-      !this.store || (this.dataServicesReady && this.store.storage.mode !== 'database') ||
+      !this.store || this.store.hasPendingWrites || (this.dataServicesReady && this.store.storage.mode !== 'database') ||
       document.visibilityState !== 'visible') return;
     // Keep draft baselines stable while the user is editing, picking dates or sorting.
     if (document.querySelector('.task-card.is-expanded, .task-card.is-swipe-selected, .task-card__dropdown, ' +
@@ -227,6 +234,7 @@ export default class ThingsPlugin extends Plugin {
     return /\bsql:\s*database is closed\b/i.test(error instanceof Error ? error.message : String(error));
   }
   private handleSyncStart = () => {
+    this.cancelDockNavigation();
     if (this.isMobileFrontend) {
       this.syncInProgress = true;
       return;
@@ -262,41 +270,158 @@ export default class ThingsPlugin extends Plugin {
     }
   };
   private handleThingsDockButtonClick = (event: MouseEvent) => {
-    if (this.isMobileFrontend) return;
-    const target = event.target as HTMLElement | null;
-    const dockButton = target?.closest('.dock__item') as HTMLElement | null;
+    if (this.isMobileFrontend || this.unloaded || this.tabActivationDepth || event.button !== 0) return;
+    const target = event.target as Element | null;
+    const dockButton = target?.closest?.('.dock__item') as HTMLElement | null;
     const dockType = dockButton?.dataset.type || "";
-    // SiYuan may namespace a plugin dock type with the plugin package name.
-    if (!dockButton || (dockType !== "things_nav" && !dockType.endsWith("things_nav"))) return;
-
+    if (!dockButton) return;
+    this.cancelDockNavigation();
+    this.sidebarFollowRevision++;
+    const activeTab = getActiveTab() as any;
+    this.rememberDocumentTab(activeTab);
+    const isThings = dockType === this.thingsDockType || dockType === 'things_nav' || dockType === `${this.name}things_nav`;
+    const isFile = dockType === 'file' && this.settingUtils?.get('tabFollowsSidebar') !== false;
+    if (!isThings && !isFile) return;
     const wasDockOpen = dockButton.classList.contains("dock__item--active");
-    // 用户主动操作优先于同步前状态，任何待执行的自动恢复都立即取消。
     if (this.hasDockRestoreIntent()) this.clearDockRestoreIntent();
-    // 同步期间只让思源处理这次原生 Dock 点击，插件不再聚焦标签页或调整布局。
     if (this.syncInProgress) return;
-
-    // Let SiYuan finish its own dock toggle first. If a Things tab is already
-    // open, focus it and preserve its view; otherwise open the configured default.
-    setTimeout(async () => {
-      const hasLiveTab = this.hasLiveThingsTab();
-      const view = hasLiveTab ? this.currentThingsView : this.getConfiguredThingsView();
-      const viewId = hasLiveTab ? this.currentThingsViewId : undefined;
-      await this.openThingsTab(view, viewId);
-      if (this.dockElement) this.setActive(this.dockElement, view, viewId);
-
-      // 每次由关闭状态展开 Things Dock，都基于新的可用空间恢复默认双栏比例。
-      // 关闭 Dock 或点击已展开的 Dock 时不重置，避免干扰思源自身的收起动作。
-      if (!wasDockOpen) {
-        this.layoutResetTimers.forEach((timer) => window.clearTimeout(timer));
-        // 交给 App 的 ResizeObserver 在 Dock 展开期间连续维持默认比例；
-        // 此处只启动一次，避免多个定时校准造成卡片分段跳动。
-        this.layoutResetTimers = [60].map((delay) => window.setTimeout(() => {
-          if (!this.isThingsDockOpen()) return;
-          window.dispatchEvent(new CustomEvent("things-reset-layout"));
-        }, delay));
-      }
+    const wasTargetActive = isThings
+      ? selectThingsTab(activeTab ? [activeTab] : [], this.name) === activeTab && !!activeTab
+      : !!getDocumentRootId(activeTab);
+    const revision = this.dockNavigationRevision;
+    // Native Dock clicks own the toggle. Navigation runs after that toggle, and
+    // a newer click/sync/unload cancels this request before it can steal focus.
+    this.dockNavigationTimer = window.setTimeout(() => {
+      this.dockNavigationTimer = null;
+      if (!this.isDockNavigationCurrent(revision)) return;
+      if (wasDockOpen && wasTargetActive && !dockButton.classList.contains('dock__item--active')) return;
+      void (async () => {
+        if (isFile) { await this.activateDocumentFromDock(revision); return; }
+        this.openThingsDock();
+        await this.activateThingsFromDock(revision);
+        if (!this.isDockNavigationCurrent(revision)) return;
+        if (this.dockElement) this.setActive(this.dockElement, this.currentThingsView, this.currentThingsViewId);
+        if (!wasDockOpen) {
+          this.layoutResetTimers.forEach(timer => window.clearTimeout(timer));
+          this.layoutResetTimers = [window.setTimeout(() => {
+            if (this.isDockNavigationCurrent(revision) && this.isThingsDockOpen()) {
+              window.dispatchEvent(new CustomEvent('things-reset-layout'));
+            }
+          }, 60)];
+        }
+      })().catch(error => {
+        if (this.isDockNavigationCurrent(revision)) showMessage(`打开页面失败：${(error as Error).message}`, 7000, 'error');
+      });
     }, 0);
   };
+
+  private cancelDockNavigation(): void {
+    this.dockNavigationRevision++;
+    if (this.dockNavigationTimer !== null) window.clearTimeout(this.dockNavigationTimer);
+    this.dockNavigationTimer = null;
+  }
+
+  private isDockNavigationCurrent(revision: number): boolean {
+    return !this.unloaded && !this.syncInProgress && revision === this.dockNavigationRevision;
+  }
+
+  private getRuntimeTabs(): RuntimeTab[] {
+    try { return getAllTabs() as RuntimeTab[]; } catch { return []; }
+  }
+
+  private getThingsRuntimeTab(): RuntimeTab | undefined {
+    return selectThingsTab(this.getRuntimeTabs(), this.name, {
+      activeTab: getActiveTab() as any, rememberedId: this.thingsTab?.id,
+    });
+  }
+
+  private focusRuntimeTab(tab?: RuntimeTab | null, head?: HTMLElement | null): boolean {
+    this.tabActivationDepth++;
+    try { return activateRuntimeTab(tab, head); }
+    finally { this.tabActivationDepth--; }
+  }
+
+  private adoptThingsRuntimeTab(tab: RuntimeTab): void {
+    const content = tab.panelElement?.querySelector<HTMLElement>('[data-things-tab-content="true"]')
+      || (tab.model as any)?.element as HTMLElement | undefined;
+    this.thingsTab = tab;
+    if (!content || (content as any).__thingsPlugin !== this) {
+      this.thingsApp = null;
+      this.thingsTabElement = null;
+      return;
+    }
+    const app = (content as any).__thingsApp;
+    if (app) { this.thingsApp = app; this.thingsTabElement = content; }
+    const state = (content as any).__thingsView || (tab.model as any)?.data;
+    if (state?.view) {
+      this.currentThingsView = state.view;
+      this.currentThingsViewId = state.viewId || undefined;
+    }
+  }
+
+  private async activateThingsFromDock(revision: number): Promise<void> {
+    if (!this.isDockNavigationCurrent(revision)) return;
+    const tab = this.getThingsRuntimeTab();
+    if (tab) { this.adoptThingsRuntimeTab(tab); this.focusRuntimeTab(tab); return; }
+    this.recoverThingsTabReferences();
+    if (this.hasLiveThingsTab()) {
+      this.focusRuntimeTab(this.thingsTab, this.getLiveThingsTabHead());
+      return;
+    }
+    if (this.focusExistingThingsTab()) return;
+    if (this.openingThingsTab) {
+      await this.openingThingsTab;
+      if (this.isDockNavigationCurrent(revision)) await this.activateThingsFromDock(revision);
+      return;
+    }
+    // A Dock entry opens the home page; the startup preference only applies at startup.
+    await this.openThingsTab('today', undefined, undefined, false);
+    if (this.isDockNavigationCurrent(revision)) {
+      const opened = this.getThingsRuntimeTab() || this.thingsTab;
+      if (opened) this.adoptThingsRuntimeTab(opened);
+      this.focusRuntimeTab(opened, this.getLiveThingsTabHead());
+    }
+  }
+
+  private rememberDocumentTab(tab?: RuntimeTab | null): void {
+    const rootId = getDocumentRootId(tab);
+    if (!rootId) return;
+    this.lastDocumentTabId = tab?.id;
+    this.lastDocumentId = rootId;
+  }
+
+  // Observation only: a Dock focus can emit switch-protyle too. Never open a
+  // sidebar here, otherwise hiding the file tree would immediately reopen it.
+  private handleDocumentTabSwitch = (event: any) => {
+    if (this.isMobileFrontend || this.unloaded || this.syncInProgress) return;
+    const protyle = event.detail?.protyle;
+    if (!protyle) return;
+    const tab = this.getRuntimeTabs().find(item => (item.model as any)?.editor?.protyle === protyle);
+    if (tab) this.rememberDocumentTab(tab);
+  };
+
+  private async activateDocumentFromDock(revision: number): Promise<void> {
+    if (!this.isDockNavigationCurrent(revision)) return;
+    const tab = selectDocumentTab(this.getRuntimeTabs(), {
+      activeTab: getActiveTab() as any, rememberedId: this.lastDocumentTabId,
+    });
+    if (tab) {
+      this.rememberDocumentTab(tab);
+      this.followDocumentTab((tab.model as any).editor.protyle);
+      this.focusRuntimeTab(tab);
+      return;
+    }
+    const fileDock = this.findDockModel(type => type === 'file');
+    const selected = fileDock?.dock.data?.[fileDock.type]?.element?.querySelector(
+      '.b3-list-item--focus[data-type="navigation-file"][data-node-id]') as HTMLElement | null;
+    const id = selected?.dataset.nodeId || this.lastDocumentId;
+    if (!id) return;
+    const opened = await openTab({ app: this.app, doc: { id }, keepCursor: true });
+    if (this.isDockNavigationCurrent(revision)) {
+      this.rememberDocumentTab(opened as any);
+      this.focusRuntimeTab(opened as any);
+    }
+  }
 
   /**
    * 思源不会让自定义标签页触发 switch-protyle，因此点击标签头后从活动 Tab
@@ -304,22 +429,24 @@ export default class ThingsPlugin extends Plugin {
    * 不依赖标签标题或不同版本中易变化的 data-* 属性。
    */
   private handleThingsTabClick = (event: MouseEvent) => {
-    if (this.isMobileFrontend) return;
-    if (this.syncInProgress || this.settingUtils?.get("tabFollowsSidebar") === false) return;
-    const target = event.target as HTMLElement | null;
-    const head = target?.closest<HTMLElement>(".layout-tab-bar .item");
-    if (!head || target?.closest(".item__close")) return;
+    if (this.isMobileFrontend || this.unloaded || this.tabActivationDepth || event.button !== 0) return;
+    const target = event.target as Element | null;
+    const head = target?.closest?.<HTMLElement>(".layout-tab-bar .item");
+    if (!head) return;
+    this.cancelDockNavigation();
+    const revision = ++this.sidebarFollowRevision;
+    if (this.syncInProgress || target?.closest('.item__close')) return;
 
     // 先让思源完成标签页聚焦，再读取活动 Tab，避免拿到点击前的文档模型。
     window.setTimeout(() => {
-      const activeTab = getActiveTab(false) as any;
-      const modelType = activeTab?.model?.type || "";
-      const isThingsTab = modelType === `${this.name}${TAB_TYPE}`
-        || activeTab === this.thingsTab
-        || activeTab?.headElement?.dataset?.thingsTab === "true"
-        || (!!this.thingsTabElement && activeTab?.panelElement?.contains(this.thingsTabElement));
+      if (this.unloaded || this.syncInProgress || revision !== this.sidebarFollowRevision || !head.isConnected) return;
+      const activeTab = this.getRuntimeTabs().find(tab => tab.headElement === head || tab.id === head.dataset.id);
+      if (!activeTab) return;
+      this.rememberDocumentTab(activeTab);
+      if (this.settingUtils?.get('tabFollowsSidebar') === false) return;
+      const isThingsTab = selectThingsTab([activeTab], this.name) === activeTab;
       if (isThingsTab) {
-        this.sidebarFollowRevision += 1;
+        this.adoptThingsRuntimeTab(activeTab);
         this.openThingsDock();
         if (this.dockElement) {
           this.setActive(this.dockElement, this.currentThingsView, this.currentThingsViewId);
@@ -350,7 +477,11 @@ export default class ThingsPlugin extends Plugin {
       return;
     }
 
-    void Promise.resolve().then(() => expandDocTree({ id: rootId, isSetCurrent: true })).catch((error) => {
+    void Promise.resolve().then(() => {
+      if (!this.unloaded && !this.syncInProgress && revision === this.sidebarFollowRevision) {
+        expandDocTree({ id: rootId, isSetCurrent: true });
+      }
+    }).catch((error) => {
       // 快速切换到其他标签后，不用旧请求覆盖新的侧边栏状态；这里只记录仍为
       // 当前请求的真实错误。expandDocTree 自身只更新文档树，不再切换 Dock。
       if (revision === this.sidebarFollowRevision) {
@@ -359,6 +490,7 @@ export default class ThingsPlugin extends Plugin {
     });
   }
   private handleThingsNavigate = async (event: Event) => {
+    this.cancelDockNavigation();
     const detail = (event as CustomEvent).detail || {};
     if (!detail.view) return;
     if (detail.openDock === true && !this.isMobileFrontend) this.openThingsDock();
@@ -471,13 +603,17 @@ export default class ThingsPlugin extends Plugin {
   }
 
   /** 聚焦仍存在的 Things 页签；返回 true 表示不得再创建新页签。 */
-  private focusExistingThingsTab(): boolean {
+  private focusExistingThingsTab(activate = true): boolean {
+    const tab = this.getThingsRuntimeTab();
+    if (tab) {
+      this.adoptThingsRuntimeTab(tab);
+      if (activate) this.focusRuntimeTab(tab);
+      return true;
+    }
     const head = this.findExistingThingsTabHead();
     if (!head) return false;
     head.dataset.thingsTab = "true";
-    if (!head.classList.contains("item--focus")) {
-      head.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    }
+    if (activate) this.focusRuntimeTab(null, head);
     return true;
   }
 
@@ -1151,7 +1287,7 @@ export default class ThingsPlugin extends Plugin {
           props: {
             view: view,
             viewId: viewId,
-            searchQuery: "",
+            searchQuery: this.data.searchQuery || "",
             store: pluginInstance.store,
             plugin: pluginInstance,
             aiEnabled: pluginInstance.settingUtils?.get("aiEnabled") !== false,
@@ -1159,6 +1295,7 @@ export default class ThingsPlugin extends Plugin {
         });
 
         (this.element as any).__thingsApp = app;
+        (this.element as any).__thingsView = { view, viewId, searchQuery: this.data.searchQuery || '' };
         pluginInstance.markThingsTab((this as any).parent, this.element as HTMLElement, app);
         pluginInstance.thingsApp = app;
         pluginInstance.currentThingsView = view as ViewType;
@@ -1233,6 +1370,7 @@ export default class ThingsPlugin extends Plugin {
     if (!this.isMobileFrontend) {
       document.addEventListener("click", this.handleThingsDockButtonClick, true);
       document.addEventListener("click", this.handleThingsTabClick, true);
+      this.eventBus.on('switch-protyle', this.handleDocumentTabSwitch);
     }
 
     // 注册命令
@@ -1296,7 +1434,7 @@ export default class ThingsPlugin extends Plugin {
       value: true,
       type: "checkbox",
       title: "标签页联动侧边栏",
-      description: "切换文档标签时打开并定位文档树；切换 Things 标签时打开 Things 侧边栏。关闭后保持思源原生的独立状态。",
+      description: "点击标签时切换对应侧栏；点击文档树图标时返回最近文档。Things 图标始终返回已有页面，无标签时打开「今天」。",
     });
 
     this.settingUtils.addItem({
@@ -1448,6 +1586,8 @@ export default class ThingsPlugin extends Plugin {
   async onunload() {
     console.log("[Things] Plugin unloaded");
     this.unloaded = true;
+    this.cancelDockNavigation();
+    this.sidebarFollowRevision++;
     for (const dispose of this.accountSettingsDisposers) dispose();
     this.accountSettingsDisposers.clear();
     closeAccountAI();
@@ -1485,6 +1625,7 @@ export default class ThingsPlugin extends Plugin {
     this.pluginMenuObserver = null;
     document.removeEventListener("click", this.handleThingsDockButtonClick, true);
     document.removeEventListener("click", this.handleThingsTabClick, true);
+    this.eventBus.off('switch-protyle', this.handleDocumentTabSwitch);
     window.removeEventListener("things-navigate", this.handleThingsNavigate);
     this.eventBus.off("sync-start", this.handleSyncStart);
     this.eventBus.off("sync-end", this.handleSyncEnd);
@@ -1568,11 +1709,12 @@ export default class ThingsPlugin extends Plugin {
 
     // 同步期间可能只保留按钮的 active class，却先把左侧布局宽度清零。
     // 此时视觉上已经收缩，不能仅凭按钮状态误判为仍处于展开状态。
-    const leftDock = this.getRuntimeLayout()?.leftDock;
-    const layoutElement = leftDock?.layout?.element as HTMLElement | undefined;
+    const dock = this.findDockModel(type => type === this.thingsDockType || type === 'things_nav' || type === `${this.name}things_nav`)?.dock;
+    const layoutElement = dock?.layout?.element as HTMLElement | undefined;
     if (!layoutElement?.isConnected || layoutElement.classList.contains("fn__none")) return false;
-    if (layoutElement.style.width === "0px" || layoutElement.clientWidth <= 1) return false;
-    if (leftDock?.pin === false && layoutElement.style.opacity === "0") return false;
+    const isBottom = dock === this.getRuntimeLayout()?.bottomDock;
+    if (isBottom ? layoutElement.clientHeight <= 1 : layoutElement.clientWidth <= 1) return false;
+    if (dock?.pin === false && layoutElement.style.opacity === "0") return false;
     return true;
   }
 
@@ -2551,7 +2693,9 @@ export default class ThingsPlugin extends Plugin {
     this.mobileTaskHost = null;
   }
 
-  private async openThingsTab(view: ViewType, viewId?: string, searchQuery?: string) {
+  private async openThingsTab(view: ViewType, viewId?: string, searchQuery?: string, activate = true) {
+    if (activate) this.cancelDockNavigation();
+    const requestRevision = this.dockNavigationRevision;
     console.log("[Things] Opening tab:", view, viewId);
     this.currentThingsView = view;
     this.currentThingsViewId = viewId || undefined;
@@ -2566,6 +2710,9 @@ export default class ThingsPlugin extends Plugin {
     // 如果已有界面，直接更新内容。自定义页签 init 时应用可能先于 Tab 引用就绪，
     // 这段窗口期同样必须复用，否则区域内点击项目会额外创建一个项目页签。
     if (this.hasLiveThingsTab()) {
+      const state = { view, viewId: viewId || undefined, searchQuery: searchQuery || '' };
+      if (this.thingsTabElement) (this.thingsTabElement as any).__thingsView = state;
+      if (this.thingsTab?.model) this.thingsTab.model.data = { ...this.thingsTab.model.data, ...state };
       this.thingsApp.$set({
         view: view,
         viewId: viewId || undefined,
@@ -2573,17 +2720,10 @@ export default class ThingsPlugin extends Plugin {
       });
       this.updateTabTitle(title);
       this.updateTabIcon(this.getViewIcon(view));
-      // 把标签页切到前台：复用路径只更新内容、不会聚焦标签页，
-      // 停留在文档页时点侧边栏会"没反应"。思源 Layout 没有公开的 focusTab，
-      // 模拟点击页签头元素（等效于用户直接点该标签页），跨版本可靠
-      try {
-        const head = this.getLiveThingsTabHead();
-        if (head && !head.classList.contains("item--focus")) {
-          head.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-        }
-      } catch {
-        /* 静默降级 */
-      }
+      // A selected header in another split is not necessarily the active pane.
+      const head = this.getLiveThingsTabHead();
+      const tab = this.getRuntimeTabs().find(tab => tab.headElement === head) || this.thingsTab;
+      if (activate) this.focusRuntimeTab(tab, head);
       return;
     }
 
@@ -2591,13 +2731,15 @@ export default class ThingsPlugin extends Plugin {
     // 先尝试从稳定内容标记恢复；若只能找到页签头，也只聚焦它并等待 SiYuan
     // 恢复对应模型，绝不能在已有页签旁再创建一个重复页签。
     if (this.recoverThingsTabReferences() && this.hasLiveThingsTab()) {
-      return this.openThingsTab(view, viewId, searchQuery);
+      return this.openThingsTab(view, viewId, searchQuery, activate);
     }
-    if (this.focusExistingThingsTab()) {
+    if (this.focusExistingThingsTab(activate)) {
+      if (!activate) return;
       // 聚焦页签会触发 SiYuan 恢复自定义模型；短暂等待后若引用已回来，
       // 再把本次目标视图同步进去。无论恢复是否完成，当前调用都不会进入
       // openTab 创建分支，因此不会生成重复页签。
       window.setTimeout(() => {
+        if (!this.isDockNavigationCurrent(requestRevision)) return;
         this.recoverThingsTabReferences();
         if (this.hasLiveThingsTab()) void this.openThingsTab(view, viewId, searchQuery);
       }, 80);
@@ -2612,11 +2754,14 @@ export default class ThingsPlugin extends Plugin {
     // the same frame, but only one custom tab may be created.
     if (this.openingThingsTab) {
       await this.openingThingsTab;
-      if (this.hasLiveThingsTab()) return this.openThingsTab(view, viewId, searchQuery);
+      if (activate && this.isDockNavigationCurrent(requestRevision) && this.hasLiveThingsTab()) {
+        return this.openThingsTab(view, viewId, searchQuery);
+      }
       return;
     }
     this.openingThingsTab = openTab({
       app: this.app,
+      keepCursor: true,
       custom: {
         icon: this.getViewIcon(view),
         title: title,
@@ -2631,6 +2776,7 @@ export default class ThingsPlugin extends Plugin {
     try {
       this.thingsTab = await this.openingThingsTab;
       this.markThingsTab(this.thingsTab);
+      if (activate && this.isDockNavigationCurrent(requestRevision)) this.focusRuntimeTab(this.thingsTab);
     } finally {
       this.openingThingsTab = null;
     }

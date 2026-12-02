@@ -870,3 +870,33 @@ test('a failed journal attempt still freezes writes even if no business write wa
   assert.deepEqual(f.files.get(WRITE_INTENT_FILE), intent);
   assert.equal(f.calls.snapshots.length, 0);
 });
+
+test('V2 moving one task in a large project writes only that row and preserves native edits', async t => {
+  const previous = (globalThis as any).Lute;
+  (globalThis as any).Lute = { New: () => memoryCodec };
+  t.after(() => { (globalThis as any).Lute = previous; });
+  const f = nativeFixture(2);
+  const tasks = Array.from({ length: 120 }, (_, i) => task(`idea-${i}`, { order: i, projectId: 'ideas', tags: ['tag'] }));
+  await f.seed({ ...empty(), tasks,
+    projects: [{ id: 'ideas', name: 'Ideas', notes: '', status: 'active', created: 10, updated: 20, order: 0, headings: [] }],
+    tags: [{ id: 'tag', name: 'Tag', order: 0 }],
+  });
+  const c = f.create(); await c.start();
+  const before = await c.read('tasks.json');
+  await f.client.setCells('tasks', [{ itemID: f.item('tasks', 'idea-50'), keyID: 'tasks-title', value: encodeCell('block', 'Native edit while dragging') }]);
+  before[0].order = 120;
+  before[0].updated = 1793156400123;
+  f.expectIntent(); f.apiCalls.length = 0;
+  await c.write('tasks.json', before);
+  const patches = f.apiCalls.filter(call => call.path === '/api/av/batchSetAttributeViewBlockAttrs');
+  assert.equal(patches.length, 1, 'one batched write instead of renumbering the whole project');
+  assert.deepEqual([...new Set(patches.flatMap(call => call.body.values.map((cell: any) => cell.itemID)))], [f.item('tasks', 'idea-0')]);
+  assert.deepEqual(patches[0].body.values.map((cell: any) => cell.keyID).sort(), ['tasks-order', 'tasks-updated']);
+  assert.equal(f.apiCalls.filter(call => call.path === '/api/av/getAttributeView').length, 12, 'three read phases retain project/area/tag dependency checks, independent of task count');
+  await c.refresh();
+  const saved = await c.read('tasks.json');
+  assert.equal(saved.find((row: any) => row.id === 'idea-50').title, 'Native edit while dragging');
+  assert.equal([...saved].sort((a, b) => a.order - b.order).at(-1)!.id, 'idea-0');
+  assert.deepEqual(saved.slice(1).map((row: any) => row.order), tasks.slice(1).map(row => row.order));
+  assert.equal(f.files.get(WRITE_INTENT_FILE), null);
+});

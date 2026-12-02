@@ -1,11 +1,12 @@
 <script lang="ts">
   import { createEventDispatcher, onDestroy } from "svelte";
   import { mobileSort, type MobileSortDrop } from '@/utils/mobileSort';
+  import { acceptsGroupDrop, dragInsertionIndex } from '@/utils/taskOrder';
   export let mobile = false;
   export let sortable = true;
 
   function mobileDrop(drop: MobileSortDrop) {
-    if (drop.from === drop.to) dispatch('reorder', { fromIndex: drop.fromIndex, toIndex: drop.toIndex, id: drop.id });
+    if (drop.from === drop.to) dispatch('reorder', { fromIndex: drop.fromIndex, toIndex: drop.toIndex, id: drop.id, beforeId: drop.beforeId });
     else dispatch('mobilecross', { id: drop.id, group: drop.to.dataset.mobileSortGroup, index: drop.toIndex });
   }
 
@@ -32,6 +33,7 @@
 
   // 记录所有元素的初始位置
   let initialPositions: Array<{ id: string; centerY: number }> = [];
+  let initialContainerTop = 0;
 
   // 鼠标状态
   let startY: number = 0;
@@ -146,7 +148,7 @@
     indicatorEl.style.top = `${y - containerRect.top}px`;
   }
 
-  export function handleDragStart(e: MouseEvent | TouchEvent, id: string) {
+  export function handleDragStart(e: MouseEvent | TouchEvent, id: string, currentEvent?: MouseEvent) {
     // touchstart 的长按计时回调已经离开原事件；在后续 touchmove 中阻止滚动。
     if (!('touches' in e)) e.preventDefault();
 
@@ -168,6 +170,7 @@
         centerY: itemRect.top + itemRect.height / 2
       };
     });
+    initialContainerTop = containerEl.getBoundingClientRect().top;
 
     // 初始化状态
     draggedId = id;
@@ -202,6 +205,7 @@
     window.addEventListener('blur', onCancel);
 
     dispatch('dragstart', { id, index });
+    if (currentEvent) onMove(currentEvent);
   }
 
   function onMove(e: MouseEvent | TouchEvent) {
@@ -221,8 +225,9 @@
       const r = containerEl.getBoundingClientRect();
       return currentY < r.top || currentY > r.bottom;
     })();
-    const firstPos = initialPositions[0];
-    const lastPos = initialPositions[initialPositions.length - 1];
+    const positions = currentDragPositions();
+    const firstPos = positions[0];
+    const lastPos = positions[positions.length - 1];
     if (!outsideSelf && firstPos && lastPos) {
       newTop = Math.max(firstPos.centerY - itemHeight, Math.min(lastPos.centerY, newTop));
     }
@@ -232,16 +237,8 @@
 
     // 计算插入索引（基于幽灵元素中心位置和初始位置）
     const ghostCenterY = newTop + itemHeight / 2;
-    let newInsertIndex = draggedIndex;
-
-    for (let i = 0; i < initialPositions.length; i++) {
-      if (initialPositions[i].id === draggedId) continue;
-      if (ghostCenterY < initialPositions[i].centerY) {
-        newInsertIndex = i;
-        break;
-      }
-      newInsertIndex = i + 1;
-    }
+    const position = dragInsertionIndex(positions, draggedId, ghostCenterY);
+    let newInsertIndex = position >= draggedIndex ? position + 1 : position;
 
     // 限制范围
     newInsertIndex = Math.max(0, Math.min(items.length, newInsertIndex));
@@ -278,21 +275,34 @@
 
     const clientY = getClientY(e);
     const clientX = getClientX(e);
-    const fromIndex = draggedIndex;
-    // insertIndex 是原数组中的插入边界；先移除源项后，向下移动需减一。
-    const toIndex = insertIndex > draggedIndex ? insertIndex - 1 : insertIndex;
     const id = draggedId;
-    // 松手时指针还在本组内 → 组内排序（reorder）；否则交给父级做跨组判定（drop）
-    const withinSelf = containerEl ? containsPoint(clientY) : true;
+    const fromIndex = draggedIndex;
+    // Mouseup can arrive after the final mousemove. Resolve the final position again,
+    // and carry a stable neighbour ID through any refresh that occurred during dragging.
+    const positions = currentDragPositions();
+    const toIndex = dragInsertionIndex(positions, id, draggedStartTop + clientY - startY + itemHeight / 2);
+    const beforeId = positions.filter(item => item.id !== id)[toIndex]?.id ?? null;
+    const hit = document.elementFromPoint(clientX, clientY);
+    const hitGroup = hit?.closest('.task-list__group-block');
+    const ownGroup = containerEl?.closest('.task-list__group-block');
+    const otherTarget = !!hit?.closest('.things-nav__item[data-view]') || !!hitGroup && hitGroup !== ownGroup;
+    // A small end gutter accepts dropping after the last row. X bounds and the
+    // actual hit target prevent that tolerance from stealing a sidebar/other-group drop.
+    const withinSelf = !!containerEl && acceptsGroupDrop(containerEl.getBoundingClientRect(), clientX, clientY, otherTarget);
 
-    cleanup();
-
-    if (withinSelf && fromIndex !== toIndex) {
-      dispatch('reorder', { fromIndex, toIndex, id });
+    if (withinSelf) {
+      dispatch('reorder', { fromIndex, toIndex, id, beforeId });
     }
-
     dispatch('drop', { id, clientX, clientY, fromGroup: groupKey, withinSelf });
+    // Subscribers publish their local order synchronously. Reveal the original node
+    // only after dispatch so Svelte hands over to that order in the same render turn.
+    cleanup();
     dispatch('dragend', { id });
+  }
+
+  function currentDragPositions() {
+    const shift = containerEl ? containerEl.getBoundingClientRect().top - initialContainerTop : 0;
+    return initialPositions.map(item => ({ ...item, centerY: item.centerY + shift }));
   }
 
   function preventSelection(event: Event) { event.preventDefault(); }

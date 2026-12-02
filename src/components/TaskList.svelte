@@ -17,7 +17,7 @@
   import { slide } from "svelte/transition";
   import TaskCard from "./TaskCard.svelte";
   import DragSort from "./DragSort.svelte";
-  import type { ViewType, Task } from "@/types";
+  import type { ViewType, Task, StoreEvent } from "@/types";
   import type { StoreManager } from "@/stores";
   import { showMessage } from "siyuan";
   import { Icon, getViewIconId, ICON_COLORS } from "@/icons";
@@ -31,6 +31,8 @@
   import { findViewportCreateTarget } from "@/utils/createPosition";
   import { selectAreaTasks } from "@/utils/areaTasks";
   import { hasStartDateArrived } from "@/utils/date";
+  import { placeCreatedTask, planTaskOrder, sortByTaskDateBuckets, taskDateBucket, type TaskDropPosition } from '@/utils/taskOrder';
+  import { taskCreationFailures, taskCreationNotice, type TaskSubmission } from '@/stores/taskCreationFailures';
 
   export let view: ViewType;
   export let viewId: string | undefined;
@@ -52,9 +54,26 @@
   const plugin = getContext<any>("plugin");
 
   let showCreateForm = false;
+  $: failedCreations = taskCreationFailures(store.tasks);
   let selectedAreaProjectId: string | undefined;
   // 创建卡片关闭时，下方任务只做即时补位；若同时执行 FLIP，会看到已有任务向上的拖影。
   let suppressTaskLayoutMotion = false;
+  let suppressDragLayoutMotion = false;
+  let dragMotionRevision = 0;
+
+  function settleDragLayout() {
+    const revision = ++dragMotionRevision;
+    suppressDragLayoutMotion = true;
+    void tick().then(() => requestAnimationFrame(() => {
+      if (revision === dragMotionRevision) suppressDragLayoutMotion = false;
+    }));
+  }
+
+  async function commitTaskDrop(operation: () => Promise<void>) {
+    settleDragLayout();
+    try { await operation(); }
+    catch (error) { showMessage(`排序或移动未保存：${(error as Error).message}`, 7000, 'error'); }
+  }
   let showEntityForm: "project" | "area" | null = null;
   const COMPLETED_GROUP = "__completed__";
 
@@ -106,14 +125,40 @@
   // 手动切换视图时置 true，抑制旧视图任务的退场动画（见下方视图切换块）
   let suppressOutro = false;
 
-  // 任务移出列表的退场动画（完成移入日志 / 视图迁移时播放）：
-  // 收缩+淡出（高度塌缩、列表自动收拢），替代原来的快速左滑
-  function slideOut(node: HTMLElement, { duration = 300 }: { duration?: number } = {}) {
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let removingRows = false;
+
+  function animateTaskSlot(node: HTMLElement, bounds: { from: DOMRect; to: DOMRect }, immediate: boolean) {
+    const duration = immediate || reducedMotion?.matches ? 0 : removingRows ? 160 : mobile ? 0 : 360;
+    return flip(node, bounds, { duration, easing: cubicOut });
+  }
+
+  function taskRowExit(node: HTMLElement, id: string) {
+    if (!store.tasks.get(id)) {
+      // Svelte already takes the outgoing slot out of flow for FLIP. Only fade
+      // the removed card; the surviving rows own the movement into its space.
+      const slot = node.parentElement!;
+      slot.classList.add('is-leaving');
+      if (!removingRows) {
+        removingRows = true;
+        void tick().then(() => { removingRows = false; });
+      }
+      return {
+        duration: suppressOutro || reducedMotion?.matches ? 0 : 90,
+        css: (t: number) => `opacity: ${t}`,
+        tick(t: number) {
+          // A fast rollback reuses the same keyed slot mid-outro. Svelte
+          // cancels the fade but leaves the absolute FLIP geometry on it.
+          if (t !== 1 || !store.tasks.get(id)) return;
+          slot.classList.remove('is-leaving');
+          for (const property of ['position', 'width', 'height', 'transform']) slot.style.removeProperty(property);
+        },
+      };
+    }
+    if (suppressOutro || reducedMotion?.matches) return { duration: 0 };
     const h = node.offsetHeight;
     return {
-      // 切换视图时持续 0（立即移除）：否则旧任务 300ms 退场期间仍占布局高度，
-      // 列表高度先胀后缩、滚动位置被钳制，视觉上整个列表"往上弹一下"
-      duration: suppressOutro ? 0 : duration,
+      duration: 300,
       easing: cubicOut,
       css: (t: number) => `opacity: ${t}; height: ${Math.max(0, t * h)}px; overflow: hidden; margin: 0;`,
     };
@@ -123,7 +168,9 @@
   onMount(() => {
     const bump = () => refreshKey++;
     const unsubs = [
-      store.tasks.on(bump),
+      // A delete acknowledgement repeats the optimistic removal. Refreshing
+      // again would restart the surviving rows' FLIP in mid-animation.
+      store.tasks.on((event: StoreEvent) => { if (event.type !== 'delete') bump(); }),
       store.projects.on(bump),
       store.areas.on(bump),
       store.tags.on(bump),
@@ -144,51 +191,7 @@
   // 随时视图排序逻辑（也用于标签/项目/区域视图）
   // 顺序：今天白天⭐️ → 今晚🌙 → 其他有日期（升序） → 无日期（保留order） → 已完成沉底
   function sortByAnytimeRules(tasks: Task[]): Task[] {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayStartTs = todayStart.getTime();
-    const todayEndTs = todayStartTs + 86400000;
-    const isToday = (ts?: number) => !!ts && ts >= todayStartTs && ts < todayEndTs;
-    const isActiveToday = (task: Task) => hasStartDateArrived(task.startDate)
-      || (!!task.deadline && isToday(task.deadline));
-    const isTonight = (ts?: number) => {
-      if (!ts) return false;
-      const d = new Date(ts);
-      return d.getHours() === 18 && d.getMinutes() === 0;
-    };
-    return [...tasks].sort((a, b) => {
-      // 已完成任务沉底
-      const aDone = a.status === 'done' ? 1 : 0;
-      const bDone = b.status === 'done' ? 1 : 0;
-      if (aDone !== bDone) return aDone - bDone;
-
-      const aDate = a.startDate || a.deadline;
-      const bDate = b.startDate || b.deadline;
-      const aIsToday = isActiveToday(a);
-      const bIsToday = isActiveToday(b);
-      const aIsTonight = isToday(a.startDate) && isTonight(a.startDate);
-      const bIsTonight = isToday(b.startDate) && isTonight(b.startDate);
-      // 今天白天（⭐️）在最上面
-      const aIsDaytime = aIsToday && !aIsTonight;
-      const bIsDaytime = bIsToday && !bIsTonight;
-      if (aIsDaytime && !bIsDaytime) return -1;
-      if (!aIsDaytime && bIsDaytime) return 1;
-      if (aIsDaytime && bIsDaytime) return b.created - a.created;
-      // 今晚（🌙）在第二
-      if (aIsTonight && !bIsTonight) return -1;
-      if (!aIsTonight && bIsTonight) return 1;
-      if (aIsTonight && bIsTonight) return b.created - a.created;
-      // 其他今天任务
-      if (aIsToday && !bIsToday) return -1;
-      if (!aIsToday && bIsToday) return 1;
-      if (aIsToday && bIsToday) return b.created - a.created;
-      // 无日期的排在最后（保留order排序，支持拖拽）
-      if (!aDate && !bDate) return a.order - b.order;
-      if (!aDate) return 1;
-      if (!bDate) return -1;
-      // 其他有日期的：时间越靠前越在上面
-      return aDate - bDate;
-    });
+    return sortByTaskDateBuckets(tasks);
   }
 
   function getTasks(
@@ -789,68 +792,70 @@
     openAICreator(null, { view, viewId });
   }
 
-  // 创建完成后：把新任务挪到插入位置（在当前视图内重写 order）
-  async function handleTaskCreated(e: CustomEvent) {
-    const created = e?.detail?.task;
-    const target = createTarget;
+  function displayOrder(group: Task[], targetView: ViewType) {
+    return targetView === 'upcoming'
+      ? [...group.filter(task => hasTimeOfDay(task.startDate)), ...group.filter(task => !hasTimeOfDay(task.startDate))]
+      : group;
+  }
+
+  function orderBucket(targetView: ViewType) {
+    const now = Date.now();
+    if (targetView === 'anytime' || targetView === 'tag' || targetView === 'area') return (task: Task) => taskDateBucket(task, now);
+    if (targetView === 'upcoming') return (task: Task) => `${task.status === 'done'}:${hasTimeOfDay(task.startDate)}`;
+    return (task: Task) => String(task.status === 'done');
+  }
+
+  function submitCreateGroup(group: Task[], destView: string) {
+    const target = activeCreateSlot;
+    const peers = target && groupedTasks.get(target.group);
+    const useSlot = target && peers?.length && destView === view &&
+      groupTasks([group[0]], view, viewId).get(target.group)?.length;
+    const orderPatches = useSlot ? placeCreatedTask(displayOrder(peers, view), target.index, group, orderBucket(view)) : [];
     closeCreateFormWithoutTaskMotion();
-    if (!created || !target) return;
-    await tick(); // 等待列表把新任务纳入
-    const list = sortedTasks;
-    const curIdx = list.findIndex((t) => t.id === created.id);
-    if (curIdx < 0) return; // 新任务不属于当前视图（如计划视图里建了无日期任务），不处理
-    let flatIdx = 0;
-    let found = false;
-    for (const [gk, items] of groupedTasks) {
-      if (gk === target.group) {
-        flatIdx += Math.min(target.index, items.length);
-        found = true;
-        break;
-      }
-      flatIdx += items.length;
+    return saveSubmission({ group, destView, orderPatches });
+  }
+
+  async function saveSubmission(submission: TaskSubmission, retry = false) {
+    const failures = failedCreations;
+    if (retry) failures.update(entries => entries.map(entry =>
+      entry.submission === submission ? { ...entry, retrying: true } : entry));
+    try {
+      const created = await store.tasks.createTaskGroup(submission.group, submission.orderPatches);
+      if (retry) failures.update(entries => entries.filter(entry => entry.submission !== submission));
+      const notice = taskCreationNotice(submission.destView, created);
+      if (notice) showMessage(notice, 7000);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failure = { submission, message, retrying: false };
+      failures.update(entries => [...entries.filter(entry => entry.submission !== submission), failure]);
+      showMessage(`「${submission.group[0].title}」未保存，草稿已保留，可在任务列表重试。`, 7000, 'error');
     }
-    if (!found || flatIdx === curIdx) return;
-    const reordered = [...list];
-    const [moved] = reordered.splice(curIdx, 1);
-    reordered.splice(flatIdx, 0, moved);
-    await store.tasks.updateTasksBatch(reordered.map((t, i) => ({ id: t.id, changes: { order: i } })));
   }
 
   // 处理拖拽排序
   // DragSort 的 fromIndex/toIndex 是组内相对索引（每个分组各有一个 DragSort 实例），
   // 必须先映射回全局列表，否则多分组视图（今天/今晚、计划按日期分组）会移错任务。
   async function handleReorder(e: CustomEvent, groupItems: Task[]) {
-    const { fromIndex, toIndex } = e.detail;
-    if (fromIndex === toIndex || !groupItems?.length) return;
-
-    // 组内应用本次移动（DragSort 插入语义：先从原位移除，再插入目标位）
-    const reordered = [...groupItems];
-    const [movedTask] = reordered.splice(fromIndex, 1);
-    reordered.splice(toIndex, 0, movedTask);
-
-    // 将分组新顺序原位写回全局列表：组外任务（含未在当前视图展示的任务）槽位不变
-    const groupIds = new Set(groupItems.map((t) => t.id));
-    let gi = 0;
-    const newTasks = [...sortedTasks].map((t) => (groupIds.has(t.id) ? reordered[gi++] : t));
-
-    // 更新任务的 order：整批一次提交（单次落盘 + 单次通知）。
-    // 逐条 updateTask 会触发 N 次全量重渲染，中间态排序来回穿插，列表会抖动数秒。
-    await store.tasks.updateTasksBatch(newTasks.map((t, i) => ({ id: t.id, changes: { order: i } })));
+    if (!groupItems?.length) return;
+    await commitTaskDrop(async () => {
+      const patches = planTaskOrder(groupItems, e.detail as TaskDropPosition, orderBucket(view));
+      if (patches.length) await store.tasks.updateTasksBatch(patches);
+    });
   }
 
   // —— 跨组拖拽（今天视图：今天/今晚；计划视图：各日期分组）→ 任务日期随落点分组调整 ——
-  function blockContains(group: string, clientY: number): boolean {
+  function blockContains(group: string, clientY: number, clientX?: number): boolean {
     const el = groupBlockRefs[group];
     if (!el) return false;
     const r = el.getBoundingClientRect();
-    return clientY >= r.top && clientY <= r.bottom;
+    return clientY >= r.top && clientY <= r.bottom && (clientX === undefined || clientX >= r.left && clientX <= r.right);
   }
 
   function trackDragOver(e: MouseEvent) {
     let over: string | null = null;
     for (const key of Object.keys(dragSortRefs)) {
       if (key === COMPLETED_GROUP) continue;
-      if (blockContains(key, e.clientY)) {
+      if (blockContains(key, e.clientY, e.clientX)) {
         over = key;
         break;
       }
@@ -870,7 +875,7 @@
 
   function trackTouchDragOver(e: TouchEvent) {
     const touch = e.touches[0];
-    if (touch) trackDragOver({ clientY: touch.clientY } as MouseEvent);
+    if (touch) trackDragOver({ clientY: touch.clientY, clientX: touch.clientX } as MouseEvent);
   }
 
   function handleGroupDragStart(group: string) {
@@ -900,15 +905,15 @@
     // 优先判定侧边栏落点：拖任务到「某天/收件箱/今天/随时/日志/项目/区域」直接转换归属
     const nav = acceptableNavAt(clientX, clientY);
     if (nav) {
-      moveTaskToView(id, nav.dataset.view as ViewType, nav.dataset.id);
+      void commitTaskDrop(() => moveTaskToView(id, nav.dataset.view as ViewType, nav.dataset.id));
       return;
     }
 
     // 其余：列表内跨组落点
     for (const key of Object.keys(dragSortRefs)) {
-      if (key === COMPLETED_GROUP || key === fromGroup || !blockContains(key, clientY)) continue;
+      if (key === COMPLETED_GROUP || key === fromGroup || !blockContains(key, clientY, clientX)) continue;
       const toIndex = dragSortRefs[key] ? dragSortRefs[key].computeInsertIndex(clientY) : 0;
-      moveTaskToGroup(id, key, toIndex);
+      void commitTaskDrop(() => moveTaskToGroup(id, key, toIndex));
       return;
     }
   }
@@ -1491,7 +1496,7 @@
       currentViewId={viewId}
       presetView={createDestView}
       presetViewId={createDestViewId}
-      on:created={handleTaskCreated}
+      {submitCreateGroup}
       on:cancel={handleCancelCreate}
     />
   {/if}
@@ -1499,6 +1504,16 @@
   <!-- 任务列表 -->
   <div class="task-list__items" class:is-create-closing={suppressTaskLayoutMotion} bind:this={itemsEl}
     use:mobileSort={{ enabled: mobile && view === 'project', draggable: '.task-list__group-block[data-sort-id]', handle: '.task-list__heading-toggle', onDrop: reorderMobileHeading }}>
+    {#each $failedCreations as failure (failure.submission.group[0].id)}
+      <div class="task-list__create-failed">
+        <div role="status"><strong>「{failure.submission.group[0].title}」未保存</strong><small>{failure.message}</small></div>
+        <button type="button" class="b3-button b3-button--outline" disabled={failure.retrying}
+          on:click={() => saveSubmission(failure.submission, true)}>{failure.retrying ? '重试中…' : '重试添加'}</button>
+        <button type="button" class="b3-button b3-button--text" disabled={failure.retrying}
+          aria-label="关闭并放弃这次未保存的草稿" title="放弃这次未保存的草稿"
+          on:click={() => failedCreations.update(entries => entries.filter(entry => entry !== failure))}>关闭</button>
+      </div>
+    {/each}
     {#if mobile && showCreateForm && !activeCreateSlot}
       <TaskCard
         mode="create"
@@ -1508,7 +1523,7 @@
         currentViewId={viewId}
         presetView={createDestView}
         presetViewId={createDestViewId}
-        on:created={handleTaskCreated}
+        {submitCreateGroup}
         on:cancel={handleCancelCreate}
       />
     {/if}
@@ -1557,9 +1572,7 @@
       {/if}
       {#each [...groupedTasks.entries()] as [group, groupItems], gi (group)}
         {@const hd = view === "upcoming" || view === "log" ? groupHeader(group) : null}
-        {@const orderedItems = view === "upcoming"
-          ? [...groupItems.filter((t) => hasTimeOfDay(t.startDate)), ...groupItems.filter((t) => !hasTimeOfDay(t.startDate))]
-          : groupItems}
+        {@const orderedItems = displayOrder(groupItems, view)}
         <div
           class="task-list__group-block"
           data-sort-id={view === 'project' && group !== COMPLETED_GROUP ? group : undefined}
@@ -1706,7 +1719,7 @@
           <DragSort
             {mobile}
             sortable={view !== 'search' && group !== COMPLETED_GROUP}
-            on:mobilecross={(event) => moveTaskToGroup(event.detail.id, event.detail.group, event.detail.index)}
+            on:mobilecross={(event) => commitTaskDrop(() => moveTaskToGroup(event.detail.id, event.detail.group, event.detail.index))}
             on:mobilestart={() => dragFromGroup = group}
             on:mobileend={() => dragFromGroup = null}
             bind:this={dragSortRefs[group]}
@@ -1725,7 +1738,7 @@
             let:handleDragStart
           >
             {#each displayItems as task, ti (task.id)}
-              <div class="task-list__animated-slot" data-sort-id={task.id} animate:flip={{ duration: mobile || suppressTaskLayoutMotion ? 0 : 360, easing: cubicOut }}>
+              <div class="task-list__animated-slot" data-sort-id={task.id} animate:animateTaskSlot={suppressTaskLayoutMotion || suppressDragLayoutMotion}>
                 {#if activeCreateSlot && activeCreateSlot.group === group && activeCreateSlot.index === ti}
                   <div class="task-list__create-slot" bind:this={createCardHostEl}>
                     <TaskCard
@@ -1738,7 +1751,7 @@
                       presetHeadingId={view === "project" && group !== "none" && group !== "all" && group !== COMPLETED_GROUP ? group : undefined}
                       presetView={createDestView}
                       presetViewId={createDestViewId}
-                      on:created={handleTaskCreated}
+                      {submitCreateGroup}
                       on:cancel={handleCancelCreate}
                     />
                   </div>
@@ -1746,7 +1759,7 @@
                 <div
                   class="task-list__item-wrapper"
                   class:is-dragging={draggedId === task.id}
-                  out:slideOut
+                  out:taskRowExit={task.id}
                 >
                   {#if view === "search" && getSearchMatchLabels(task).length}
                     <div class="task-list__search-matches">
@@ -1766,7 +1779,7 @@
                     {registerItem}
                     {unregisterItem}
                     on:dragstart={(e) => {
-                      if (view !== "search" && group !== COMPLETED_GROUP) handleDragStart(e.detail.event, task.id);
+                      if (view !== "search" && group !== COMPLETED_GROUP) handleDragStart(e.detail.event, task.id, e.detail.currentEvent);
                     }}
                   />
                 </div>
@@ -1784,7 +1797,7 @@
                   presetHeadingId={view === "project" && group !== "none" && group !== "all" && group !== COMPLETED_GROUP ? group : undefined}
                   presetView={createDestView}
                   presetViewId={createDestViewId}
-                  on:created={handleTaskCreated}
+                  {submitCreateGroup}
                   on:cancel={handleCancelCreate}
                 />
               </div>
@@ -1826,6 +1839,17 @@
 </div>
 
 <style lang="scss">
+  .task-list__create-failed {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0;
+    > div { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+    strong, small { display: block; }
+    small { color: var(--b3-theme-on-surface); }
+  }
+
   .task-list {
     flex: 1;
     display: flex;
@@ -2488,6 +2512,10 @@
         opacity: 0;
         pointer-events: none;
       }
+    }
+
+    &__animated-slot:global(.is-leaving) {
+      pointer-events: none;
     }
 
     // 关闭新建卡片时禁止已有任务补位动画，避免半透明卡片上出现向上移动的任务拖影。

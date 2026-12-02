@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { get } from 'svelte/store';
+import { taskCreationFailures, taskCreationNotice } from '../src/stores/taskCreationFailures.ts';
+import { placeCreatedTask } from '../src/utils/taskOrder.ts';
 
 // Execute the real component handlers with synthetic events/storage; no SiYuan data or browser is needed.
 const card = readFileSync(new URL('../src/components/TaskCard.svelte', import.meta.url), 'utf8');
@@ -43,7 +46,7 @@ function completionFixture(write: (id: string, changes: any) => Promise<any>) {
     store: { tasks: { updateTask: write, get: () => ({ id: 'one' }) } }, showMessage: (message: string) => messages.push(message),
     setTimeout(callback: () => void) { timer = callback; return 1; }, clearTimeout() { timer = undefined; },
     console: { error() {} }, document: { removeEventListener() {} }, window: { removeEventListener() {} },
-    handleOutsideClick() {}, handleCardExpanded() {}, handleDropdownOutside() {}, copyFeedbackTimer: null, touchDragTimer: null,
+    handleOutsideClick() {}, handleCardExpanded() {}, handleDropdownOutside() {}, cancelMouseDrag() {}, copyFeedbackTimer: null, touchDragTimer: null,
   });
   return { context, messages, fire: () => { const next = timer; timer = undefined; next?.(); }, hasTimer: () => !!timer };
 }
@@ -142,6 +145,7 @@ test('create retries reuse one immutable submission and ignore repeated clicks w
     selectedTags: [], projectId: undefined, areaId: undefined, headingId: undefined, priority: 'none',
     prefilledData: undefined, presetView: undefined, currentView: 'inbox', currentViewId: undefined, presetHeadingId: undefined,
     mobile: true, destroyed: false, titleInput: null, checklist: [{ id: 'row', title: 'Child', completed: false }],
+    submitCreateGroup: undefined, taskCreationNotice() {},
     closeMobilePicker() {}, showMessage() {}, console: { error() {} }, dispatch() { dispatched++; },
     store: { tasks: {
       prepareTaskGroup(data: any, items: any[]) { prepared++; return [{ id: 'parent', ...data }, ...items.map(item => ({ ...item, id: 'child', parentId: 'parent' }))]; },
@@ -162,4 +166,77 @@ test('create retries reuse one immutable submission and ignore repeated clicks w
   await retry;
   assert.equal(dispatched, 1);
   assert.equal(context.title, '');
+});
+
+test('manual task creation closes before persistence, keeps failed drafts separate and retries only on request', async () => {
+  const list = readFileSync(new URL('../src/components/TaskList.svelte', import.meta.url), 'utf8');
+  const handlers = list.slice(list.indexOf('  function displayOrder('), list.indexOf('  async function handleReorder('));
+  const controls = list.match(/\{#each \$failedCreations[\s\S]*?\{\/each\}/)![0];
+  const clicks = [...controls.matchAll(/on:click=\{(.+?)\}>/g)].map(match => match[1]);
+  assert.equal(clicks.length, 2);
+  const calls: Array<{ group: any[]; patches: any[]; resolve: (task: any) => void; reject: (error: Error) => void }> = [];
+  let closes = 0;
+  const tasks = { createTaskGroup(group: any[], patches: any[]) {
+    assert.ok(closes > 0, 'the editor must hand the submission off before the first write');
+    return new Promise((resolve, reject) => calls.push({ group, patches, resolve, reject }));
+  } };
+  const failures = taskCreationFailures(tasks as any);
+  const row = (id: string, order: number) => ({ id, title: id, order, created: 1, status: 'todo' });
+  const day = [row('a', 1), row('b', 1)];
+  const context = execute(handlers + `
+    function retry(failure) { return (${clicks[0]})(); }
+    function dismiss(failure) { return (${clicks[1]})(); }
+  `, {
+    store: { tasks }, failedCreations: failures, view: 'today', viewId: undefined,
+    activeCreateSlot: { group: 'day', index: 1 },
+    groupedTasks: new Map([['day', day], ['night', [row('untouched', 1)]]]),
+    groupTasks: (parents: any[]) => new Map([['day', parents]]),
+    placeCreatedTask, taskCreationNotice, showMessage() {}, Error,
+    closeCreateFormWithoutTaskMotion() { closes++; },
+  });
+  const first = [row('first', 9), { ...row('child', 10), parentId: 'first' }];
+  const second = [row('second', 30)];
+  const saveFirst = context.submitCreateGroup(first, 'today');
+  assert.equal(closes, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].group, first);
+  assert.equal(calls[0].patches.length, 1, 'the first write includes any rank repairs for the chosen slot');
+  const after = day.map(task => ({ ...task, ...calls[0].patches.find(patch => patch.id === task.id)?.changes }));
+  assert.ok(after[0].order < first[0].order && first[0].order < after[1].order);
+  assert.equal(first[1].order, 10);
+
+  context.activeCreateSlot = null;
+  const saveSecond = context.submitCreateGroup(second, 'today');
+  calls[1].reject(new Error('second failed first'));
+  await saveSecond;
+  calls[0].reject(new Error('first failed later'));
+  await saveFirst;
+  await flush();
+  assert.equal(calls.length, 2);
+  const reopened = taskCreationFailures(tasks as any);
+  const [failureTwo, failureOne] = get(reopened);
+  assert.equal(failureOne.submission.group, first);
+  assert.equal(failureTwo.submission.group, second);
+
+  context.view = 'inbox';
+  const retry = context.retry(failureOne);
+  assert.equal(get(reopened).find(entry => entry.submission === failureOne.submission)?.retrying, true);
+  assert.equal(calls[2].group, calls[0].group);
+  assert.equal(calls[2].patches, calls[0].patches);
+  context.dismiss(failureTwo);
+  calls[2].reject(new Error('retry failed'));
+  await retry;
+  await flush();
+  const pending = get(reopened);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].submission, failureOne.submission);
+  assert.equal(pending[0].retrying, false);
+  assert.equal(calls.length, 3, 'dismissing a draft and receiving a failure must not start another save');
+
+  const last = context.retry(pending[0]);
+  assert.equal(calls[3].group, first);
+  calls[3].resolve(first[0]);
+  await last;
+  assert.equal(get(reopened).length, 0);
+  assert.equal(closes, 2, 'retrying an older draft leaves the current editor alone');
 });

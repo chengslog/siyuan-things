@@ -5,6 +5,7 @@
   import { showMessage } from "siyuan";
   import type { Task, Priority, RepeatRule, TaskStatus } from "@/types";
   import type { StoreManager } from "@/stores";
+  import { taskCreationNotice } from "@/stores/taskCreationFailures";
   import { formatRelativeDate, hasStartDateArrived, isOverdue } from "@/utils/date";
   import { isTodayDate, isTomorrowDate, formatDateFull } from "@/utils/calendar";
   import DatePicker from "./DatePicker.svelte";
@@ -21,7 +22,7 @@
   import { formatTaskAsMarkdown } from "@/utils/taskMarkdown";
   import {
     snapshotTaskDraft, planTaskDraft, reconcileTaskDraft, acknowledgeTaskDraft,
-    rememberTaskDraft, recalledTaskDraft,
+    rememberTaskDraft, recalledTaskDraft, registerPendingTaskDraft, pendingTaskDraft,
     type TaskDraft, type TaskDraftField,
   } from "@/utils/taskDraft";
   import { planChecklistDraft, rememberChecklistDraft, recalledChecklistDraft,
@@ -51,6 +52,7 @@
   // 创建触发方式分开控制：手动新建默认都启用，AI 结果只保留显式按钮。
   export let createOnBlur: boolean = true;
   export let createOnEnter: boolean = true;
+  export let submitCreateGroup: ((group: Task[], destView: string) => Promise<void>) | undefined = undefined;
   // 新建卡片工具栏中的显式提交按钮（AI 整理结果使用）
   export let showCreateButton: boolean = false;
   export let createButtonLabel: string = "添加";
@@ -144,6 +146,8 @@
   let draftBaseline: TaskDraft | null = null;
   let draftTaskId: string | undefined;
   let draftSaveQueue: Promise<boolean> = Promise.resolve(true);
+  let draftSaveRevision = 0;
+  let draftInFlight: { id: string; baseline: TaskDraft; fields: TaskDraftField[] } | null = null;
   let destroyed = false;
   let draftConflicts: TaskDraftField[] = [];
   const draftFieldLabels: Record<TaskDraftField, string> = {
@@ -182,10 +186,18 @@
       displayDraft(recalled?.draft ?? remote);
       draftTaskId = value.id;
     }
-    const next = reconcileTaskDraft(draftBaseline, currentDraft(), remote);
+    const local = currentDraft();
+    const next = reconcileTaskDraft(draftBaseline, local, remote);
+    // Store changes are visible before disk acknowledgement. Keep the submitted
+    // draft recoverable until its save succeeds, including edits typed meanwhile.
+    const held = pendingTaskDraft(store, value.id) || (draftInFlight?.id === value.id ? draftInFlight : null);
+    if (held) {
+      next.baseline = acknowledgeTaskDraft(next.baseline, held.baseline, held.fields);
+      next.draft = acknowledgeTaskDraft(next.draft, local, held.fields);
+    }
     draftBaseline = next.baseline;
     displayDraft(next.draft);
-    draftConflicts = planTaskDraft(draftBaseline, next.draft, remote).conflicts;
+    draftConflicts = planTaskDraft(draftBaseline, next.draft, remote).conflicts.filter(field => !held?.fields.includes(field));
     rememberDraft();
     if (!expanded && !swipeToolsOpen) syncChecklistDraft(value.id);
   }
@@ -208,13 +220,19 @@
   $: if (mode === 'edit' && task) syncTaskDraft(task);
 
   function persistDraft(fields?: readonly TaskDraftField[], animate = false): Promise<boolean> {
+    const revision = draftSaveRevision;
     const save = async () => {
+      // Blur and collapse can enqueue the same edit. A failure requires an
+      // explicit later retry, not a duplicate already waiting in this queue.
+      if (revision !== draftSaveRevision) return false;
       if (mode !== 'edit' || !task || !draftBaseline) return true;
       const id = task.id;
       const baseline = snapshotTaskDraft(draftBaseline);
       const submitted = currentDraft();
+      let finishPending: (() => void) | undefined;
       if (!Object.keys(planTaskDraft(baseline, submitted, baseline, fields).changes).length) return true;
       const conflict = (names: readonly TaskDraftField[]) => {
+        draftSaveRevision++;
         draftConflicts = [...names];
         rememberDraft();
         if (!destroyed) expanded = true;
@@ -224,6 +242,7 @@
       try {
         const remote = store.tasks.get(id);
         if (!remote) {
+          draftSaveRevision++;
           rememberDraft();
           showMessage('任务已被移走或删除，未重新创建；未保存的草稿已保留在本次会话中。', 10000);
           return false;
@@ -236,25 +255,35 @@
         }
         if (animate && willChangeCauseMove(plan.changes)) {
           isMovingOut = true;
-          // Keep the draft mounted until the write succeeds or a conflict can be shown.
-          await new Promise(resolve => setTimeout(resolve, 300));
-          const latest = store.tasks.get(id);
-          if (!latest) throw new Error('任务已被移走或删除');
-          plan = planTaskDraft(baseline, submitted, snapshotTaskDraft(latest), fields);
-          if (plan.conflicts.length) return conflict(plan.conflicts);
         }
+        draftInFlight = { id, baseline, fields: Object.keys(plan.changes) as TaskDraftField[] };
+        finishPending = registerPendingTaskDraft(store, id, baseline, draftInFlight.fields);
+        rememberDraft();
         const saved = Object.keys(plan.changes).length
           ? await store.tasks.updateTask(id, plan.changes)
           : store.tasks.get(id);
         if (!saved) throw new Error('任务已被移走或删除');
+        finishPending();
+        draftInFlight = null;
         draftBaseline = acknowledgeTaskDraft(draftBaseline, snapshotTaskDraft(saved), Object.keys(plan.changes) as TaskDraftField[]);
         syncTaskDraft(saved);
         return true;
       } catch {
+        draftSaveRevision++;
+        finishPending?.();
+        draftInFlight = null;
+        const latest = store.tasks.get(id);
+        if (latest) syncTaskDraft(latest);
         rememberDraft();
+        if (!destroyed && latest) {
+          expanded = true;
+          document.addEventListener('click', handleOutsideClick);
+        }
         showMessage('任务未保存成功，草稿已保留，请稍后重试。', 7000);
         return false;
       } finally {
+        finishPending?.();
+        draftInFlight = null;
         isMovingOut = false;
       }
     };
@@ -352,6 +381,7 @@
 
   // 拖拽状态
   let dragTimer: any = null;
+  let mouseDownEvent: MouseEvent | null = null;
   let isClick = true;
   let pointerDownHere = false; // 本次按下是否发生在卡片自身（区分外部拖拽，如 + 按钮拖到卡片上松手）
   let touchDragTimer: any = null;
@@ -388,15 +418,20 @@
       // 项目视图：继承插入落点的标题分组（此前缺这步，分组下新建的任务全掉进未分组）
       if (destView === 'project' && presetHeadingId) headingId = presetHeadingId;
       if (destView === 'someday') someday = true;
-      if (!collapsedPreview && (!aiPreview || aiPreviewActive)) setTimeout(() => titleInput?.focus(), 100);
+      if (submitCreateGroup) {
+        void tick().then(() => { if (!destroyed) titleInput?.focus({ preventScroll: true }); });
+      } else if (!collapsedPreview && (!aiPreview || aiPreviewActive)) {
+        setTimeout(() => { if (!destroyed) titleInput?.focus(); }, 100);
+      }
       if ((mobile || collapsibleCreate) && expanded) {
-        setTimeout(() => document.addEventListener('click', handleOutsideClick), 10);
+        setTimeout(() => { if (!destroyed) document.addEventListener('click', handleOutsideClick); }, 10);
       }
     }
   });
 
   onDestroy(() => {
     destroyed = true;
+    cancelMouseDrag();
     document.removeEventListener('click', handleOutsideClick);
     window.removeEventListener('card-expanded', handleCardExpanded as EventListener);
     document.removeEventListener('mousedown', handleDropdownOutside, true);
@@ -817,9 +852,15 @@
     showTagPicker = false;
     showProjectAreaPicker = false;
     if (mode === 'edit' && task) {
-      if (!await persistDraft(undefined, true)) return;
+      const saving = persistDraft(undefined, true);
       expanded = false;
       notesExpanded = false;
+      document.removeEventListener('click', handleOutsideClick);
+      if (!await saving && !destroyed && store.tasks.get(task.id)) {
+        expanded = true;
+        document.addEventListener('click', handleOutsideClick);
+      }
+      return;
     }
     document.removeEventListener('click', handleOutsideClick);
   }
@@ -1253,7 +1294,7 @@
     return targetView !== currentView;
   }
 
-  // 应用变更：若会导致视图迁移，先播放置灰动画再写入 store（列表移除的滑出动画由 TaskList 的 outro 负责）
+  // 立即提交变更；列表移除的滑出动画由 TaskList 的 outro 负责。
   async function applyChangeWithAnimation(changes: Partial<Task>) {
     return persistDraft(Object.keys(changes) as TaskDraftField[], true);
   }
@@ -1266,24 +1307,54 @@
     const target = e.target as HTMLElement;
     if (target.closest('button') || target.closest('input') || target.closest('textarea')) return;
 
+    cancelMouseDrag();
     pointerDownHere = true;
     isClick = true;
+    document.addEventListener('mouseup', cancelMouseDrag);
+    window.addEventListener('blur', cancelMouseDrag);
     if (mode === 'create') return;
-    dragTimer = setTimeout(() => {
-      if (isClick) {
-        isClick = false;
-        dispatch('dragstart', { event: e });
-      }
-    }, 200);
+    mouseDownEvent = e;
+    document.addEventListener('mousemove', handlePendingMouseMove);
+    dragTimer = setTimeout(() => startMouseDrag(), 200);
+  }
+
+  function handlePendingMouseMove(e: MouseEvent) {
+    if (!mouseDownEvent) return;
+    if (e.buttons === 0) { cancelMouseDrag(); return; }
+    const dx = e.clientX - mouseDownEvent.clientX, dy = e.clientY - mouseDownEvent.clientY;
+    if (dx * dx + dy * dy >= 36) startMouseDrag(e);
+  }
+
+  function startMouseDrag(currentEvent?: MouseEvent) {
+    if (!mouseDownEvent || !pointerDownHere || !isClick) return;
+    const event = mouseDownEvent;
+    if (dragTimer) clearTimeout(dragTimer);
+    dragTimer = null;
+    document.removeEventListener('mousemove', handlePendingMouseMove);
+    mouseDownEvent = null;
+    isClick = false;
+    dispatch('dragstart', { event, currentEvent });
+  }
+
+  function clearMouseDragTracking() {
+    if (dragTimer) clearTimeout(dragTimer);
+    dragTimer = null;
+    mouseDownEvent = null;
+    document.removeEventListener('mousemove', handlePendingMouseMove);
+    document.removeEventListener('mouseup', cancelMouseDrag);
+    window.removeEventListener('blur', cancelMouseDrag);
+  }
+
+  function cancelMouseDrag() {
+    clearMouseDragTracking();
+    pointerDownHere = false;
+    isClick = true;
   }
 
   function handleMouseUp(e: MouseEvent) {
     if (collapsedPreview) return;
     if (mode === 'create' && !collapsibleCreate) return;
-    if (dragTimer) {
-      clearTimeout(dragTimer);
-      dragTimer = null;
-    }
+    clearMouseDragTracking();
     // 按下不在本卡片上（如 + 按钮拖到此处松手）→ 不视为点击，避免误展开成“第二个卡片”
     const wasDown = pointerDownHere;
     pointerDownHere = false;
@@ -1429,18 +1500,13 @@
         pendingCreateView = destView;
         closeMobilePicker();
       }
-      const newTask = await store.tasks.createTaskGroup(pendingCreateGroup);
-      const taskData = pendingCreateGroup[0];
-      const destView = pendingCreateView;
-
-      // 随时视图要求任务带项目/区域/标签，都不带时任务实际归收件箱，明确告知用户
-      if (
-        destView === "anytime" &&
-        !taskData.projectId && !taskData.areaId &&
-        (!taskData.tags || taskData.tags.length === 0)
-      ) {
-        showMessage("任务未设置项目/区域/标签，已归入收件箱（随时视图只显示带项目/区域/标签的任务）", 7000);
+      if (submitCreateGroup) {
+        await submitCreateGroup(pendingCreateGroup, pendingCreateView!);
+        return;
       }
+      const newTask = await store.tasks.createTaskGroup(pendingCreateGroup);
+      const notice = taskCreationNotice(pendingCreateView, newTask);
+      if (notice) showMessage(notice, 7000);
 
       pendingCreateGroup = null;
       if (destroyed) {
@@ -1501,6 +1567,7 @@
   function handleBlur(e: FocusEvent) {
     if (mode !== 'create' || mobile || isInteracting || !createOnBlur) return;
     setTimeout(() => {
+      if (destroyed) return;
       const activeElement = document.activeElement;
       if (cardEl && !cardEl.contains(activeElement)) {
         const hasContent = title.trim() || notes.trim() || checklist.some(item => item.title.trim());
@@ -2190,7 +2257,7 @@
   {/if}
 </div>
 
-        {#if mobile && (expanded || swipeToolsOpen) && !pendingCreateGroup}
+        {#if mobile && (expanded || swipeToolsOpen) && !pendingCreateGroup && !isDeleting && (!task || store.tasks.get(task.id))}
           <div
             class="task-card__mobile-more-shell"
             class:is-editor-footer={expanded}

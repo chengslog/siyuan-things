@@ -4,10 +4,16 @@ import { BaseStore } from './base.ts';
 import { genUUID } from '../utils/id.ts';
 import { initialRepeatStartDate, nextRepeatTimestamp } from '../utils/recurrence.ts';
 import { removeTagId } from '../utils/tagCleanup.ts';
+import type { OrderPatch } from '../utils/taskOrder.ts';
 import { isTaskVisibleForProjectStatus } from '../utils/taskVisibility.ts';
-import { saveFiles, usesNativeStorage } from '../storage/bridge.ts';
+import { usesNativeStorage } from '../storage/bridge.ts';
+import { copyState, type CollectionState } from './optimisticState.ts';
 
 export class TaskStore extends BaseStore<Task> {
+  private childrenByParent?: Map<string, Task[]>;
+  private freshCreateGroups = new WeakSet<readonly Task[]>();
+  private creatingGroups = new WeakMap<readonly Task[], Promise<Task>>();
+  private creationRanks = new WeakMap<readonly Task[], { id: string; before: number | undefined; after: number }[]>();
   private archiveFileName: string;
   private archivedItems: Map<string, Task> = new Map();
   private trashFileName = 'tasks-trash.json';
@@ -83,16 +89,20 @@ export class TaskStore extends BaseStore<Task> {
   /**
    * 加载数据（包括归档）
    */
-  async load(): Promise<void> {
-    const [data, archive, trash] = await Promise.all([
-      this.plugin.loadData(this.fileName),
-      this.plugin.loadData(this.archiveFileName),
-      this.plugin.loadData(this.trashFileName),
-    ]);
-    const items = this.readCollection(data, this.fileName);
-    const archivedItems = this.readCollection(archive, this.archiveFileName);
+  protected override collectionFiles(): string[] { return [this.fileName, this.archiveFileName, this.trashFileName]; }
+
+  protected override captureCollections(): CollectionState {
+    // Local mutations have already updated items, before any optimistic listeners run.
+    this.childrenByParent = undefined;
+    return copyState({ [this.fileName]: [...this.items.values()], [this.archiveFileName]: [...this.archivedItems.values()], [this.trashFileName]: this.trashBatches });
+  }
+
+  protected override validateCollections(state: CollectionState): void {
+    const items = this.readCollection(state[this.fileName], this.fileName);
+    const archivedItems = this.readCollection(state[this.archiveFileName], this.archiveFileName);
     if ([...items.keys()].some(id => archivedItems.has(id))) throw new Error('当前任务和归档中存在重复 ID，未覆盖数据。');
-    if (trash != null && trash !== '' && !Array.isArray(trash)) throw new Error('Invalid Things trash');
+    const trash = state[this.trashFileName];
+    if (trash != null && !Array.isArray(trash)) throw new Error('Invalid Things trash');
     const batches = trash || [];
     for (const batch of batches) {
       if (!batch || typeof batch.id !== 'string' || !Array.isArray(batch.tasks) ||
@@ -100,44 +110,32 @@ export class TaskStore extends BaseStore<Task> {
         throw new Error('Invalid Things trash batch');
       }
     }
-    // Publish all three collections only after every collection passes validation.
-    this.items = items;
-    this.archivedItems = archivedItems;
-    this.trashBatches = batches;
-    this.emit({ type: 'change', ids: [] });
+    if (new Set(batches.map(batch => batch.id)).size !== batches.length) throw new Error('回收记录包含重复批次，未覆盖数据。');
+  }
+
+  protected override publishCollections(state: CollectionState): void {
+    // Publish all three collections together, retaining later local edits over committed data.
+    this.items = this.readCollection(state[this.fileName], this.fileName);
+    this.childrenByParent = undefined;
+    this.archivedItems = this.readCollection(state[this.archiveFileName], this.archiveFileName);
+    this.trashBatches = state[this.trashFileName] as typeof this.trashBatches;
   }
 
   /** Move tasks (including checklist children) to a recoverable trash file. */
   async trashTasks(ids: string[]): Promise<number> {
     const selected = new Set(ids);
-    let added: boolean;
-    do {
-      added = false;
-      for (const task of this.items.values()) {
-        if (task.parentId && selected.has(task.parentId) && !selected.has(task.id)) {
-          selected.add(task.id); added = true;
-        }
-      }
-    } while (added);
+    for (const id of selected) {
+      for (const child of this.getSubTasks(id)) selected.add(child.id);
+    }
     const tasks = Array.from(selected).map((id) => this.items.get(id)).filter((task): task is Task => !!task);
     if (!tasks.length) return 0;
-    const batch = { id: `trash-${Date.now()}`, deletedAt: Date.now(), tasks };
+    const batch = { id: `trash-${genUUID()}`, deletedAt: Date.now(), tasks: copyState(tasks) };
     this.trashBatches.push(batch);
     for (const task of tasks) this.items.delete(task.id);
-    // Publish the reversible local change immediately. "delete" still means durable success;
-    // persistTaskCollections reloads the committed snapshot and emits change on failure.
-    this.emit({ type: 'change', ids: tasks.map((task) => task.id) });
-    try { await this.persistTaskCollections(); }
-    catch (error) {
-      // A successful reload replaces batch objects. If reads failed as well as the write,
-      // restore this optimistic change without overwriting any unrelated local edits.
-      if (this.trashBatches.includes(batch)) {
-        this.trashBatches = this.trashBatches.filter(item => item !== batch);
-        for (const task of tasks) if (!this.items.has(task.id) && !this.archivedItems.has(task.id)) this.items.set(task.id, task);
-        this.emit({ type: 'change', ids: tasks.map(task => task.id) });
-      }
-      throw error;
-    }
+    this.childrenByParent = undefined;
+    if (usesNativeStorage(this.plugin)) {
+      await this.saveRemovalBatch(new Set(tasks.map(task => task.id)), this.trashFileName, batch);
+    } else await this.persistTaskCollections();
     this.emit({ type: 'delete', ids: tasks.map((task) => task.id) });
     return tasks.filter((task) => !task.parentId).length;
   }
@@ -161,17 +159,7 @@ export class TaskStore extends BaseStore<Task> {
    * 保存归档数据
    */
   private async persistTaskCollections(): Promise<void> {
-    try {
-      await saveFiles(this.plugin, {
-        [this.fileName]: Array.from(this.items.values()),
-        [this.archiveFileName]: Array.from(this.archivedItems.values()),
-        [this.trashFileName]: this.trashBatches,
-      });
-      await this.load();
-    } catch (error) {
-      try { await this.load(); } catch { /* Keep the original failure. */ }
-      throw error;
-    }
+    await this.save();
   }
 
   /**
@@ -272,16 +260,33 @@ export class TaskStore extends BaseStore<Task> {
     const children = checklist.filter(item => item.title.trim()).map((item, index) => this.prepareTask({
       title: item.title, parentId: parent.id, status: item.completed ? 'done' : 'todo', order: parent.order + index + 1,
     }));
-    return [parent, ...children];
+    const group = [parent, ...children];
+    this.freshCreateGroups.add(group);
+    return group;
   }
 
-  /** One logical save for the parent and its checklist. Existing identities are never overwritten. */
-  async createTaskGroup(group: readonly Task[]): Promise<Task> {
+  /** Save the parent, checklist and any insertion-related rank changes together. */
+  createTaskGroup(group: readonly Task[], orderPatches: readonly OrderPatch[] = []): Promise<Task> {
+    const pending = this.creatingGroups.get(group);
+    if (pending) return pending;
+    const firstSubmission = this.freshCreateGroups.delete(group);
+    // Register before publishing an optimistic change: even synchronous listeners
+    // submitting the same group must wait for the same database acknowledgement.
+    let acknowledge!: (write: Promise<Task>) => void;
+    const creating = new Promise<Task>(resolve => { acknowledge = resolve; })
+      .finally(() => this.creatingGroups.delete(group));
+    this.creatingGroups.set(group, creating);
+    acknowledge(this.insertTaskGroup(group, firstSubmission, orderPatches));
+    return creating;
+  }
+
+  private async insertTaskGroup(group: readonly Task[], firstSubmission: boolean, orderPatches: readonly OrderPatch[]): Promise<Task> {
     const parent = group[0];
     if (!parent || parent.parentId || new Set(group.map(task => task.id)).size !== group.length ||
         group.slice(1).some(task => task.parentId !== parent.id)) throw new Error('无效的任务创建记录。');
-    // A prior write may have succeeded despite a lost response. Read it back before retrying.
-    await this.load();
+    // A retry may follow a lost response or partial save. Only newly allocated
+    // IDs from this loaded store can use the current state on their first try.
+    if (!firstSubmission || !this.collectionsLoaded) await this.load();
     const removed = new Set([
       ...this.archivedItems.keys(), ...this.trashBatches.flatMap(batch => batch.tasks.map(task => task.id)),
     ]);
@@ -289,10 +294,34 @@ export class TaskStore extends BaseStore<Task> {
     const missing = group.filter(task => !this.items.has(task.id));
     if (missing.length) {
       await this.batch(() => {
+        // If any group member was already saved, preserve subsequent user sorting on retry.
+        if (orderPatches.length && missing.length === group.length) {
+          this.applyCreationRanks(group, firstSubmission, orderPatches);
+        }
         for (const task of missing) this.items.set(task.id, { ...task, tags: [...task.tags] });
       });
     }
-    return this.items.get(parent.id)!;
+    // A later optimistic delete may already hide a successfully committed parent.
+    return this.items.get(parent.id) || parent;
+  }
+
+  private applyCreationRanks(group: readonly Task[], firstSubmission: boolean, patches: readonly OrderPatch[]): void {
+    if (firstSubmission) {
+      this.creationRanks.set(group, patches.map(({ id, changes }) => ({
+        id, before: this.items.get(id)?.order, after: changes.order,
+      })));
+    }
+    // The whole repair describes one gap. A peer move invalidates it even when no new rows were saved.
+    const ranks = this.creationRanks.get(group);
+    if (!ranks?.every(({ id, before }) => {
+      const peer = this.items.get(id);
+      return peer && Object.is(peer.order, before);
+    })) return;
+    const updated = Date.now();
+    for (const { id, after } of ranks) {
+      const peer = this.items.get(id)!;
+      if (peer.order !== after) this.items.set(id, { ...peer, order: after, updated });
+    }
   }
 
   private prepareTask(partial: Partial<Task> & { title: string }): Task {
@@ -348,10 +377,10 @@ export class TaskStore extends BaseStore<Task> {
       updated.completedDate = Date.now();
     }
 
-    await this.update(updated);
+    const confirmed = await this.update(updated, Object.keys(changes));
 
     // The native coordinator commits completion, recurrence and its recovery journal together.
-    if (native) return this.get(id);
+    if (native) return confirmed;
 
     if (changes.status === 'done' && task.status !== 'done' && updated.repeatRule && !updated.recurrenceGeneratedAt && !updated.parentId) {
       const next = await this.createRecurringOccurrence(updated);
@@ -387,7 +416,7 @@ export class TaskStore extends BaseStore<Task> {
         next.updated = now;
         this.items.set(id, next);
       }
-    });
+    }, patches.map(({ id, changes }) => ({ id, fields: Object.keys(changes) })));
   }
 
   private async createRecurringOccurrence(source: Task): Promise<Task> {
@@ -434,9 +463,19 @@ export class TaskStore extends BaseStore<Task> {
    * 获取子任务（按 order 排序）
    */
   getSubTasks(parentId: string): Task[] {
-    return this.getAll()
-      .filter(t => t.parentId === parentId)
-      .sort((a, b) => a.order - b.order);
+    if (!this.childrenByParent) {
+      const groups = new Map<string, Task[]>();
+      for (const task of this.items.values()) {
+        const parent = task.parentId;
+        if (parent == null) continue;
+        const siblings = groups.get(parent);
+        if (siblings) siblings.push(task);
+        else groups.set(parent, [task]);
+      }
+      for (const siblings of groups.values()) siblings.sort((a, b) => a.order - b.order);
+      this.childrenByParent = groups;
+    }
+    return this.childrenByParent.get(parentId)?.slice() ?? [];
   }
 
   /**

@@ -223,6 +223,111 @@ test('a lost delete response does not restore tasks confirmed deleted by readbac
   assert.equal(f.files.get('tasks-trash.json')[0].tasks[0].id, 'parent');
 });
 
+test('native bulk deletion publishes one change without serializing unrelated tasks and freezes checklist snapshots', async () => {
+  const child = task('child', { parentId: 'parent', tags: ['original'] });
+  const f = fixture({ active: [child, task('other'), task('parent'), task('second')] });
+  await f.store.load();
+  const oldChild = f.store.get(child.id)!;
+  let captures = 0;
+  const other = f.store.get('other')!;
+  Object.defineProperty(other, 'toJSON', { value() { captures++; return { ...other }; } });
+  const events: string[] = [];
+  f.store.on(event => events.push(event.type));
+
+  const deleting = f.store.trashTasks(['second', 'parent', 'child', 'parent', 'missing']);
+  assert.equal(captures, 0);
+  assert.deepEqual(events, ['change']);
+  assert.deepEqual(f.store.getAll().map(row => row.id), ['other']);
+  assert.deepEqual(f.store.getSubTasks('parent'), []);
+  oldChild.tags.push('edited after deletion');
+  const restoring = f.store.restoreLastTrashedBatch();
+  assert.deepEqual(f.store.get('child')?.tags, ['original']);
+
+  assert.deepEqual(await Promise.all([deleting, restoring]), [2, 2]);
+  assert.equal(f.groupedWrites.length, 2);
+  const batches = f.groupedWrites[0]['tasks-trash.json'];
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0].tasks.map((row: any) => row.id).sort(), ['child', 'parent', 'second']);
+  assert.deepEqual(f.store.get('child'), child);
+  assert.deepEqual(f.files.get('tasks-trash.json'), []);
+});
+
+test('a listener edit queued by a failing deletion runs after it and survives the rollback', async () => {
+  const f = fixture({ active: [task('parent'), task('child', { parentId: 'parent' }), task('other')] });
+  await f.store.load();
+  const writes: string[] = [];
+  f.plugin[STORAGE_BRIDGE].writeFiles = async () => { writes.push('delete'); throw new Error('offline'); };
+  const save = f.plugin.saveData;
+  f.plugin.saveData = async (name, value) => { writes.push('edit'); await save(name, value); };
+  let edited: Promise<unknown> | undefined;
+  f.store.on(event => {
+    if (event.type === 'change' && event.ids.includes('parent') && !f.store.get('parent')) {
+      edited = f.store.updateTask('other', { title: 'keep this edit' });
+    }
+  });
+  const deleting = f.store.delete('parent');
+  assert.ok(edited, 'the listener ran before deletion returned');
+  await Promise.all([assert.rejects(deleting, /offline/), edited]);
+  assert.deepEqual(writes, ['delete', 'edit']);
+  assert.ok(f.store.get('parent'));
+  assert.equal(f.store.getSubTasks('parent')[0].id, 'child');
+  assert.equal(f.store.get('other')?.title, 'keep this edit');
+  assert.deepEqual(f.files.get('tasks-trash.json'), []);
+});
+
+test('deleting from a store with unsaved initial data retains the other initial tasks', async () => {
+  const f = fixture();
+  class SeededStore extends TaskStore {
+    seed() {
+      for (const id of ['first', 'remaining']) this.items.set(id, task(id));
+    }
+  }
+  const store = new SeededStore(f.plugin as any);
+  store.seed();
+  await store.delete('first');
+  assert.deepEqual(f.files.get('tasks.json').map((row: any) => row.id), ['remaining']);
+  assert.equal(f.files.get('tasks-trash.json')[0].tasks[0].id, 'first');
+});
+
+test('unchanged write confirmations isolate mutable view references from later writes and refresh the checklist index', async () => {
+  const child = task('child', { parentId: 'parent', tags: ['original'] });
+  const f = fixture({ active: [task('first'), task('second'), task('parent'), child] });
+  await f.store.load();
+  const oldChild = f.store.get('child')!;
+  const first = f.store.delete('first');
+  oldChild.tags.push('unsaved while writing');
+  oldChild.parentId = 'elsewhere';
+  assert.equal(f.store.getSubTasks('elsewhere').length, 1);
+  await first;
+  assert.deepEqual(f.store.get('child'), child);
+  assert.deepEqual(f.store.getSubTasks('parent').map(row => row.id), ['child']);
+  assert.notEqual(f.store.get('child'), oldChild);
+
+  f.store.get('child')!.tags.push('unsaved after confirmation');
+  await f.store.delete('second');
+  assert.deepEqual(f.files.get('tasks.json').find((row: any) => row.id === 'child'), child);
+  assert.deepEqual(f.store.get('child'), child);
+});
+
+test('an equal explicit reload discards direct view edits and a changed readback publishes nested fields', async () => {
+  const original = task('parent', { tags: ['tag'], details: { flag: true } });
+  const f = fixture({ active: [original] });
+  await f.store.load();
+  const events: string[] = [];
+  f.store.on(event => events.push(event.type));
+  f.store.get('parent')!.tags.push('unsaved');
+  const reorderedKeys = Object.fromEntries(Object.entries(original).reverse());
+  f.files.set('tasks.json', [reorderedKeys]);
+  await f.store.load();
+  assert.deepEqual(f.store.get('parent'), original);
+  assert.deepEqual(events, []);
+
+  f.files.set('tasks.json', [{ ...reorderedKeys, details: { flag: false } }]);
+  await f.store.load();
+  assert.deepEqual(events, ['change']);
+  assert.deepEqual(f.store.get('parent'), { ...original, details: { flag: false } });
+});
+
 test('native grouped save failure restores the previous cache and cannot announce deletion', async () => {
   const original = task('parent');
   const f = fixture({ active: [original] });

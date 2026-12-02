@@ -20,6 +20,9 @@ export class StoreManager {
   readonly storage: StorageCoordinator;
   private dataPlugin: Plugin;
   private loading?: Promise<void>;
+  get hasPendingWrites(): boolean {
+    return this.tasks.hasPendingWrites || this.projects.hasPendingWrites || this.areas.hasPendingWrites || this.tags.hasPendingWrites;
+  }
 
   constructor(plugin: Plugin) {
     const client = new SiYuanAVClient(createKernelRequest(fetchSyncPost));

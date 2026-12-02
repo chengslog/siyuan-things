@@ -89,3 +89,36 @@ export function recalledTaskDraft(owner: object, id: string) {
   const value = drafts.get(owner)?.get(id);
   return value && { baseline: snapshotTaskDraft(value.baseline), draft: snapshotTaskDraft(value.draft) };
 }
+
+// Moving between groups can replace a card while its save is still pending.
+// Share the unacknowledged fields with the replacement card until disk confirms.
+type PendingDraft = { baseline: TaskDraft; fields: readonly TaskDraftField[] };
+const pendingDrafts = new WeakMap<object, Map<string, Set<PendingDraft>>>();
+export function registerPendingTaskDraft(owner: object, id: string, baseline: TaskDraft, fields: readonly TaskDraftField[]): () => void {
+  let values = pendingDrafts.get(owner);
+  if (!values) pendingDrafts.set(owner, values = new Map());
+  let entries = values.get(id);
+  if (!entries) values.set(id, entries = new Set());
+  const entry = { baseline: snapshotTaskDraft(baseline), fields: [...fields] };
+  entries.add(entry);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entries!.delete(entry);
+    if (!entries!.size && values!.get(id) === entries) values!.delete(id);
+  };
+}
+
+export function pendingTaskDraft(owner: object, id: string): PendingDraft | undefined {
+  const entries = pendingDrafts.get(owner)?.get(id);
+  if (!entries?.size) return;
+  const fields = new Set<TaskDraftField>();
+  const baseline = snapshotTaskDraft({});
+  for (const entry of entries) for (const field of entry.fields) {
+    if (fields.has(field)) continue;
+    fields.add(field);
+    copyField(baseline, entry.baseline, field);
+  }
+  return { baseline, fields: [...fields] };
+}
