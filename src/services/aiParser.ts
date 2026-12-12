@@ -356,33 +356,39 @@ async function streamChat(
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: !done });
     const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
+    // At EOF the remaining line may contain the last content delta.
+    buffer = done ? '' : lines.pop() || '';
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) continue;
       const data = trimmed.slice(5).trim();
       if (!data || data === '[DONE]') continue;
+      let chunk;
       try {
-        const json = JSON.parse(data);
-        const delta = json.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-          reasoning += delta.reasoning_content;
-          callbacks.onReasoning(reasoning);
-        }
-        if (typeof delta.content === 'string' && delta.content) {
-          content += delta.content;
-          callbacks.onContent(content);
-        }
+        chunk = JSON.parse(data);
       } catch {
-        // 忽略单行格式错误，继续读取后续 SSE 数据。
+        throw new Error('AI 响应流包含无效数据，请重试');
+      }
+      const choice = chunk?.choices?.[0];
+      if (choice?.finish_reason === 'length') {
+        throw new Error('AI 回复已达到输出长度上限，请缩小本次任务范围后重试');
+      }
+      const delta = choice?.delta;
+      if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) {
+        reasoning += delta.reasoning_content;
+        callbacks.onReasoning(reasoning);
+      }
+      if (typeof delta?.content === 'string' && delta.content) {
+        content += delta.content;
+        callbacks.onContent(content);
       }
     }
+    if (done) break;
   }
 
+  if (!content.trim()) throw new Error('AI 未返回回答内容，请重试');
   return { reasoning, content };
 }
 
