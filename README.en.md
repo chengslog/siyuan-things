@@ -32,6 +32,8 @@ Use natural language such as:
 
 > What tasks are in Upcoming?
 
+If the assistant reports that the response reached the output limit, create tasks in smaller batches or break down one task at a time.
+
 > Find possible duplicate tasks and suggest which ones to keep.
 
 The AI assistant supports follow-up conversations, so you can refine the current draft or operate on tasks found in the previous response. Generated tasks stay with their conversation round: pending tasks in the current round open by default, older rounds collapse automatically, and added tasks show their project, area, or Inbox destination. Ambiguous create-or-search requests also provide one-click choices. AI is optional and requires an OpenAI-compatible service.
