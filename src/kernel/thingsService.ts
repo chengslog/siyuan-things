@@ -4,6 +4,9 @@
  */
 
 import type { Area, Priority, Project, ProjectStatus, RepeatRule, Tag, Task, TaskStatus } from '../types.ts';
+import { projectBody, replaceProjectBody, changeGoal, projectProgress, planGoal, projectSections, sectionId } from '../utils/projectGoals.ts';
+import { dayStart, scopeTasks, skipReason, scheduleSnapshot } from '../utils/goalSchedule.ts';
+import { sha256Bytes } from './crypto.ts';
 import { genUUID } from '../utils/id.ts';
 import { initialRepeatStartDate, nextRepeatTimestamp } from '../utils/recurrence.ts';
 import { isTaskVisibleForProjectStatus } from '../utils/taskVisibility.ts';
@@ -36,6 +39,7 @@ export interface AgentTaskView {
   completedDateText?: string;
   projectId?: string;
   projectName?: string;
+  goalStageId?: string;
   areaId?: string;
   areaName?: string;
   headingId?: string;
@@ -92,6 +96,25 @@ function resolveByIdOrName<T extends { id: string }>(
   }
   const available = items.slice(0, 20).map(i => getName(i)).join('、');
   throw new KernelApiError(404, `未找到${label}「${trimmed}」${available ? `；当前可用${label}：${available}` : ''}`);
+}
+
+function digest(value: unknown) {
+  // Native MCP supplies Go maps whose property iteration order is unstable.
+  const canonical = JSON.stringify(value, (_key, v) => v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v);
+  return Array.from(sha256Bytes(canonical), n => n.toString(16).padStart(2, '0')).join('');
+}
+
+function goalView(ws: LoadedWorkspace, id: string) {
+  const p = ws.projects.find(p => p.id === id);
+  if (!p) throw new KernelApiError(404, '项目 ID 不存在');
+  const state = projectProgress(p,ws.tasks);
+  const describe = (t:Task) => ({...scheduleSnapshot(t),title:t.title,headingId:t.headingId});
+  const stages = state.stages.map(s => ({...s,tasks:s.tasks.map(t=>({...describe(t),stageId:s.id}))}));
+  const ungrouped = state.ungrouped.map(describe);
+  return {projectId:id,name:p.name,status:p.status,title:projectBody(p),notes:projectBody(p),
+    ...state, stages, ungrouped, history:p.goal?.stages || [],
+    revision:digest([p.id,p.name,p.status,p.updated,p.notes,p.goal,stages,ungrouped]) };
 }
 
 export class ThingsAgentService {
@@ -183,6 +206,7 @@ export class ThingsAgentService {
     delete next.completedDate;
     delete next.recurrenceGeneratedAt;
     delete next.parentId;
+    delete next.goalStageId;
     delete next.blockId;
 
     if (completed.startDate !== undefined) next.startDate = nextRepeatTimestamp(completed.startDate, completed.repeatRule);
@@ -241,6 +265,8 @@ export class ThingsAgentService {
     const areaId = task.areaId || project?.areaId;
     const area = areaId ? maps.areas.get(areaId) : undefined;
     const heading = project && task.headingId ? (project.headings || []).find(h => h.id === task.headingId) : undefined;
+    const sections = project ? projectSections(project) : [];
+    const group = sectionId(sections,task);
     const resolvedTags = (task.tags || []).map(id => ({
       id,
       name: maps.tags.get(id)?.name || id,
@@ -254,6 +280,7 @@ export class ThingsAgentService {
 
     return {
       id: task.id,
+      goalStageId: sections.find(h=>h.id===group)?.stageId,
       title: task.title,
       notes: task.notes || '',
       status: task.status,
@@ -294,6 +321,9 @@ export class ThingsAgentService {
   async getStatus(): Promise<Record<string, any>> {
     const ws = await this.storage.load();
     return {
+      goalApiVersion: 1,
+      draftApiVersion: 1,
+      confirmation: 'plugin-ui',
       mode: ws.mode,
       schemaVersion: ws.schemaVersion,
       counts: {
@@ -344,6 +374,9 @@ export class ThingsAgentService {
       .map(project => ({
         id: project.id,
         name: project.name,
+        goalTitle: projectBody(project),
+        notes: projectBody(project),
+        currentStageId: projectProgress(project,ws.tasks).currentStageId,
         status: project.status,
         ...(project.areaId ? { areaId: project.areaId, areaName: maps.areas.get(project.areaId)?.name } : {}),
         ...(project.deadline !== undefined ? { deadline: project.deadline, deadlineText: formatDateForAgent(project.deadline) } : {}),
@@ -482,164 +515,296 @@ export class ThingsAgentService {
     throw new KernelApiError(404, `未找到任务：${id}`);
   }
 
-  async createTask(input: Record<string, any>): Promise<{ task: AgentTaskView; createdTags?: Array<{ id: string; name: string }> }> {
-    return this.storage.enqueueWrite(async () => {
-      const title = typeof input.title === 'string' ? input.title.trim() : '';
-      if (!title) throw new KernelApiError(400, '任务标题（title）不能为空');
+  private prepareDraft(input: Record<string, any>, ws: LoadedWorkspace, nowTs: number) {
+    const title = typeof input.title === 'string' ? input.title.trim() : '';
+    if (!title) throw new KernelApiError(400, '任务标题（title）不能为空');
 
-      const ws = await this.storage.loadForWrite();
-      const nowTs = this.now();
+    const priority: Priority = input.priority ? String(input.priority).trim().toLowerCase() as Priority : 'none';
+    if (!VALID_PRIORITIES.has(priority)) {
+      throw new KernelApiError(400, `无效的优先级：${input.priority}，可选值：none, low, medium, high`);
+    }
 
-      const priority: Priority = input.priority ? String(input.priority).trim().toLowerCase() as Priority : 'none';
-      if (!VALID_PRIORITIES.has(priority)) {
-        throw new KernelApiError(400, `无效的优先级：${input.priority}，可选值：none, low, medium, high`);
+    const status: TaskStatus = input.status ? String(input.status).trim().toLowerCase() as TaskStatus : 'todo';
+    if (status !== 'todo' && status !== 'done') {
+      throw new KernelApiError(400, `新建任务状态仅支持 todo 或 done`);
+    }
+
+    let repeatRule: RepeatRule | undefined;
+    if (input.repeatRule) {
+      const rule = String(input.repeatRule).trim().toLowerCase() as RepeatRule;
+      if (!VALID_REPEAT_RULES.has(rule)) {
+        throw new KernelApiError(400, `无效的重复规则：${input.repeatRule}，可选值：daily, weekdays, weekly, monthly, yearly`);
       }
+      repeatRule = rule;
+    }
 
-      const status: TaskStatus = input.status ? String(input.status).trim().toLowerCase() as TaskStatus : 'todo';
-      if (status !== 'todo' && status !== 'done') {
-        throw new KernelApiError(400, `新建任务状态仅支持 todo 或 done`);
-      }
+    let projectId: string | undefined;
+    let resolvedProject: Project | undefined;
+    if (input.projectId || input.project) {
+      resolvedProject = resolveByIdOrName(ws.projects, p => p.name, String(input.projectId || input.project), '项目');
+      projectId = resolvedProject.id;
+    }
 
-      let repeatRule: RepeatRule | undefined;
-      if (input.repeatRule) {
-        const rule = String(input.repeatRule).trim().toLowerCase() as RepeatRule;
-        if (!VALID_REPEAT_RULES.has(rule)) {
-          throw new KernelApiError(400, `无效的重复规则：${input.repeatRule}，可选值：daily, weekdays, weekly, monthly, yearly`);
-        }
-        repeatRule = rule;
-      }
+    let areaId: string | undefined;
+    if (!projectId && (input.areaId || input.area)) {
+      areaId = resolveByIdOrName(ws.areas, a => a.name, String(input.areaId || input.area), '区域').id;
+    }
 
-      let projectId: string | undefined;
-      let resolvedProject: Project | undefined;
-      if (input.projectId || input.project) {
-        resolvedProject = resolveByIdOrName(ws.projects, p => p.name, String(input.projectId || input.project), '项目');
-        projectId = resolvedProject.id;
-      }
+    let headingId: string | undefined;
+    if (input.headingId || input.heading) {
+      if (!resolvedProject) throw new KernelApiError(400, '指定项目分组（heading）时必须同时指定所属项目（project）');
+      const heading = resolveByIdOrName(
+        resolvedProject.headings || [],
+        h => h.title,
+        String(input.headingId || input.heading),
+        `项目「${resolvedProject.name}」的分组`,
+      );
+      headingId = heading.id;
+    }
 
-      let areaId: string | undefined;
-      if (!projectId && (input.areaId || input.area)) {
-        areaId = resolveByIdOrName(ws.areas, a => a.name, String(input.areaId || input.area), '区域').id;
-      }
+    // Validate dates, someday, and notes BEFORE creating any missing tags so failed validation leaves no orphans.
+    const someday = input.someday === true ? true : undefined;
+    let startDate = parseAgentDateInput(input.startDate, 'startDate', nowTs);
+    const deadline = parseAgentDateInput(input.deadline, 'deadline', nowTs);
+    if (someday && startDate !== undefined) {
+      throw new KernelApiError(400, 'someday=true 与 startDate 不能同时设置');
+    }
+    if (!someday && repeatRule) {
+      startDate = initialRepeatStartDate(repeatRule, startDate, deadline, nowTs);
+    }
 
-      let headingId: string | undefined;
-      if (input.headingId || input.heading) {
-        if (!resolvedProject) throw new KernelApiError(400, '指定项目分组（heading）时必须同时指定所属项目（project）');
-        const heading = resolveByIdOrName(
-          resolvedProject.headings || [],
-          h => h.title,
-          String(input.headingId || input.heading),
-          `项目「${resolvedProject.name}」的分组`,
-        );
-        headingId = heading.id;
-      }
+    const notes = typeof input.notes === 'string' ? input.notes : '';
+    if (ws.mode === 'database' && ws.schemaVersion === 1 && notes) {
+      throw new KernelApiError(400, '当前数据库为 V1 备注格式，暂不支持通过外部智能体写入非空备注；请先在 Things 设置中升级到 V2 富文本备注，或留空备注');
+    }
 
-      // Validate dates, someday, and notes BEFORE creating any missing tags so failed validation leaves no orphans.
-      const someday = input.someday === true ? true : undefined;
-      let startDate = parseAgentDateInput(input.startDate, 'startDate', nowTs);
-      const deadline = parseAgentDateInput(input.deadline, 'deadline', nowTs);
-      if (someday && startDate !== undefined) {
-        throw new KernelApiError(400, 'someday=true 与 startDate 不能同时设置');
-      }
-      if (!someday && repeatRule) {
-        startDate = initialRepeatStartDate(repeatRule, startDate, deadline, nowTs);
-      }
-
-      const notes = typeof input.notes === 'string' ? input.notes : '';
-      if (ws.mode === 'database' && ws.schemaVersion === 1 && notes) {
-        throw new KernelApiError(400, '当前数据库为 V1 备注格式，暂不支持通过外部智能体写入非空备注；请先在 Things 设置中升级到 V2 富文本备注，或留空备注');
-      }
-
-      const missingTagNames: string[] = [];
-      const existingTagIds: string[] = [];
-      const createMissing = input.createMissingTags === true;
-      if (Array.isArray(input.tags)) {
-        for (const rawTag of input.tags) {
-          const ref = String(rawTag || '').trim();
-          if (!ref) continue;
-          try {
-            const found = resolveByIdOrName(ws.tags, t => t.name, ref, '标签');
-            if (!existingTagIds.includes(found.id)) existingTagIds.push(found.id);
-          } catch (err) {
-            if (!createMissing) throw err;
-            if (!missingTagNames.some(n => normalizeText(n) === normalizeText(ref))) {
-              missingTagNames.push(ref);
-            }
+    const missingTagNames: string[] = [];
+    const existingTagIds: string[] = [];
+    const createMissing = input.createMissingTags === true;
+    if (Array.isArray(input.tags)) {
+      for (const rawTag of input.tags) {
+        const ref = String(rawTag || '').trim();
+        if (!ref) continue;
+        try {
+          const found = resolveByIdOrName(ws.tags, t => t.name, ref, '标签');
+          if (!existingTagIds.includes(found.id)) existingTagIds.push(found.id);
+        } catch (err) {
+          if (!createMissing) throw err;
+          if (!missingTagNames.some(n => normalizeText(n) === normalizeText(ref))) {
+            missingTagNames.push(ref);
           }
         }
       }
+    }
 
-      const createdTags: Tag[] = [];
-      const tagIds = [...existingTagIds];
-      if (missingTagNames.length) {
-        let nextTagOrder = nextOrderOf(ws.tags);
-        for (const tagName of missingTagNames) {
-          const created: Tag = { id: genUUID(), name: tagName, order: nextTagOrder++ };
-          await this.storage.insertTag(ws, created);
-          ws.tags.push(created);
-          createdTags.push(created);
-          tagIds.push(created.id);
-        }
-      }
+    if (missingTagNames.length) throw new KernelApiError(400, '请先创建缺少的标签，再生成草稿');
+    const tagIds = existingTagIds;
+    if ((input.projectId && input.projectId !== projectId) || (input.headingId && headingId !== input.headingId))
+      throw new KernelApiError(400, '项目或分组 ID 无效');
+    if (input.stageId !== undefined) {
+      const section = resolvedProject && projectSections(resolvedProject).find(h=>h.stageId===input.stageId);
+      if (!input.projectId || !section || (headingId && headingId!==section.id))
+        throw new KernelApiError(400,'阶段与分类不匹配，请重读项目目标');
+      if (resolvedProject?.headings.some(h=>h.id===section.id)) headingId=section.id;
+    }
+    if (status !== 'todo') throw new KernelApiError(400, '草稿不能直接完成任务');
+    const nextOrder = nextOrderOf(ws.tasks.filter(t => !t.parentId));
+    const taskId = genUUID();
+    const blockId = typeof input.blockId === 'string' && input.blockId.trim() ? input.blockId.trim() : undefined;
 
-      const nextOrder = nextOrderOf(ws.tasks.filter(t => !t.parentId));
-      const taskId = genUUID();
-      const blockId = typeof input.blockId === 'string' && input.blockId.trim() ? input.blockId.trim() : undefined;
+    const mainTask: Task = {
+      id: taskId,
+      goalStageId: input.stageId,
+      title,
+      notes,
+      status,
+      ...(status === 'done' ? { completedDate: nowTs } : {}),
+      priority,
+      created: nowTs,
+      updated: nowTs,
+      ...(startDate !== undefined ? { startDate } : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
+      ...(someday ? { someday: true } : {}),
+      ...(repeatRule ? { repeatRule } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(areaId ? { areaId } : {}),
+      ...(headingId ? { headingId } : {}),
+      tags: tagIds,
+      order: nextOrder,
+      ...(blockId ? { blockId } : {}),
+    };
 
-      const mainTask: Task = {
-        id: taskId,
-        title,
-        notes,
-        status,
-        ...(status === 'done' ? { completedDate: nowTs } : {}),
-        priority,
-        created: nowTs,
-        updated: nowTs,
-        ...(startDate !== undefined ? { startDate } : {}),
-        ...(deadline !== undefined ? { deadline } : {}),
-        ...(someday ? { someday: true } : {}),
-        ...(repeatRule ? { repeatRule } : {}),
-        ...(projectId ? { projectId } : {}),
-        ...(areaId ? { areaId } : {}),
-        ...(headingId ? { headingId } : {}),
-        tags: tagIds,
-        order: nextOrder,
-        ...(blockId ? { blockId } : {}),
-      };
-
-      const subtasks: Task[] = [];
-      if (Array.isArray(input.checklist)) {
-        input.checklist.forEach((item, idx) => {
-          const subTitle = typeof item === 'string' ? item.trim() : (typeof item?.title === 'string' ? item.title.trim() : '');
-          if (!subTitle) return;
-          const done = typeof item === 'object' && item?.done === true;
-          subtasks.push({
-            id: genUUID(),
-            title: subTitle,
-            notes: '',
-            status: done ? 'done' : 'todo',
-            ...(done ? { completedDate: nowTs } : {}),
-            priority: 'none',
-            created: nowTs,
-            updated: nowTs,
-            parentId: taskId,
-            tags: [],
-            order: idx,
-          });
+    const subtasks: Task[] = [];
+    if (Array.isArray(input.checklist)) {
+      input.checklist.forEach((item, idx) => {
+        const subTitle = typeof item === 'string' ? item.trim() : (typeof item?.title === 'string' ? item.title.trim() : '');
+        if (!subTitle) return;
+        const done = typeof item === 'object' && item?.done === true;
+        subtasks.push({
+          id: genUUID(),
+          title: subTitle,
+          notes: '',
+          status: done ? 'done' : 'todo',
+          ...(done ? { completedDate: nowTs } : {}),
+          priority: 'none',
+          created: nowTs,
+          updated: nowTs,
+          parentId: taskId,
+          tags: [],
+          order: idx,
         });
+      });
+    }
+
+    return { task: mainTask, children: subtasks, suggestion: parseAgentDateInput(input.suggestedDate, 'startDate', nowTs) };
+  }
+
+  // No approval flag or commit endpoint. Only the local Things UI owns insertion.
+  async propose(input: Record<string, any>, single = false) {
+    return this.storage.enqueueWrite(async () => {
+      const ws = await this.storage.loadForWrite();
+      const now = this.now();
+      const list = single ? [input] : input.items;
+      if (!Array.isArray(list) || !list.length || list.length > 500)
+        throw new KernelApiError(400, '请提供 1–500 条草稿');
+      const key = input.requestId ?? digest(input);
+      if (typeof key !== 'string' || !key.trim() || key.length > 200 || (!single && !input.requestId))
+        throw new KernelApiError(400, '计划需要稳定 requestId');
+      const all = await this.storage.readDrafts();
+      const hash = digest([single,input]);
+      const existing = all.find((d:any) => d.requestId === key);
+      if (existing) {
+        if (existing.hash !== hash) throw new KernelApiError(409, '同一 requestId 的内容或项目已变化');
+        if (existing.expires <= now) throw new KernelApiError(409, '草稿已过期，请核对已存项后重新预览');
+        return this.describeDraft(existing, ws);
       }
+      const project = ws.projects.find(p => p.id === input.projectId);
+      if (input.projectId !== undefined && !project) throw new KernelApiError(404,'项目 ID 不存在');
+      if (input.goalStageId !== undefined || list.some(i => i?.goalStageId !== undefined))
+        throw new KernelApiError(400,'请使用 stageId 和项目 revision 提交阶段草稿');
+      const staged = list.some(i => i?.stageId !== undefined);
+      if (staged && (!project || project.status !== 'active' || goalView(ws, project.id).revision !== input.revision))
+        throw new KernelApiError(409, '目标版本已变化，请重新读取');
+      const items = list.map((i, index) => {
+        if (!i || typeof i !== 'object' || (staged && !i.stageId) ||
+            (!single && (i.project || i.projectId && i.projectId !== input.projectId)))
+          throw new KernelApiError(400,'计划不能混合项目或遗漏阶段');
+        const draft = this.prepareDraft({...i, projectId:input.projectId},ws,now);
+        draft.task.order += index;
+        return draft;
+      });
+      const owner = ws.projects.find(p => p.id === items[0].task.projectId);
+      const draft = { id:genUUID(), version:genUUID(), requestId:key, hash, expires:now+86400000,
+        projectId:owner?.id, projectName:owner?.name, goal:staged && owner ? planGoal(owner) : undefined, items };
+      await this.storage.saveDrafts([...all,draft]);
+      await this.notify('draft', ['tasks'], []);
+      return this.describeDraft(draft,ws);
+    });
+  }
 
-      const toInsert = [mainTask, ...subtasks];
-      await this.storage.insertTasks(ws, toInsert);
-      ws.tasks.push(...toInsert);
+  private describeDraft(d:any, ws:LoadedWorkspace) {
+    const saved = new Set([...ws.tasks,...ws.archived].map(t => t.id));
+    const savedIds = d.items.filter((i:any) => saved.has(i.task.id)).map((i:any) => i.task.id);
+    return {...d,savedIds,status:savedIds.length === d.items.length ? 'saved' : d.expires <= this.now() ? 'expired' : 'pending',
+      instruction:'在 Things 今天页打开「待确认计划」。分阶段默认空选，仅点击确认添加所选才保存当前阶段所选项。'};
+  }
 
-      const entities: Array<'tasks' | 'projects' | 'tags'> = createdTags.length ? ['tasks', 'tags'] : ['tasks'];
-      await this.notify('create_task', entities, toInsert.map(t => t.id));
+  async drafts(id?:string) {
+    const all = await this.storage.readDrafts();
+    const records = all.filter((d:any) => id ? d.id === id : d.expires > this.now());
+    if (!records.length) return { drafts:[] };
+    const ws = await this.storage.load();
+    return { drafts:records.map((d:any) => this.describeDraft(d,ws)) };
+  }
 
-      const maps = this.buildMaps(ws);
-      return {
-        task: this.formatTask(mainTask, ws, maps, true, false),
-        ...(createdTags.length ? { createdTags: createdTags.map(t => ({ id: t.id, name: t.name })) } : {}),
+  async getGoal(projectId:string) {
+    return goalView(await this.storage.load(),projectId);
+  }
+
+  async updateGoal(input:Record<string,any>) {
+    return this.storage.enqueueWrite(async () => {
+      const ws = await this.storage.loadForWrite();
+      const { projectId, revision, action, stageId, taskId } = input;
+      const view = goalView(ws,projectId);
+      if (view.revision !== revision) throw new KernelApiError(409,'目标或任务已变化，请重新读取');
+      const p = ws.projects.find(p => p.id === projectId)!;
+      const text = (key:string) => {
+        const value = input[key];
+        if (typeof value !== 'string' || !value.trim()) throw new KernelApiError(400,'缺少 '+key);
+        return value.trim();
       };
+      if (action === 'link' || action === 'unlink') {
+        const task = ws.tasks.find(t => t.id === taskId && !t.parentId && t.projectId === projectId);
+        if (!task || !view.stages.some(s => s.id === stageId)) throw new KernelApiError(400,'待办或阶段不属于该项目');
+        if (task.headingId && action==='link') throw new KernelApiError(409,'请直接调整待办分类');
+        if (action === 'link' ? task.goalStageId || task.status === 'canceled' : task.goalStageId !== stageId)
+          throw new KernelApiError(409,'关联已变化或重复');
+        await this.storage.patchTasks(ws,[{task:{...task,goalStageId:action === 'link' ? stageId : undefined,
+          updated:Math.max(this.now(),task.updated+1)},changedFields:new Set(['goalStageId']),notesChanged:false}]);
+        await this.notify(action,['tasks'],[taskId]);
+      } else {
+        let updated = p;
+        try {
+          if (action === 'title' || action === 'notes') {
+            if (typeof input[action] !== 'string') throw new Error('请提供正文字符串');
+            if (input.title !== undefined && input.notes !== undefined && input.title !== input.notes)
+              throw new Error('目标与备注为同一正文，请只提供一份');
+            updated = replaceProjectBody(p, input[action]);
+          }
+          else if (action === 'stage') {
+            if (stageId && view.stages.some(s=>s.id===stageId && p.headings.some(h=>h.id===s.headingId)))
+              throw new Error('请在项目页编辑分类');
+            const goal = changeGoal(p.goal,{type:'stage',id:stageId === undefined ? undefined : text('stageId'),name:text('name'),condition:input.condition?.trim() || '全部待办完成'});
+            if (!stageId) goal.stages[goal.stages.length-1].standalone = true;
+            updated = {...p,goal};
+          }
+          else throw new Error('未知目标操作');
+        } catch(e) { throw new KernelApiError(400,(e as Error).message); }
+        await this.storage.patchGoal(ws,{...updated,updated:Math.max(p.updated+1,this.now())});
+        await this.notify(action,['projects'],[projectId]);
+      }
+      return this.getGoal(projectId);
+    });
+  }
+
+  private undo = new Map<string,{day:number;projectId:string;stageId:string;rows:Task[]}>();
+  async scheduleStage(input:Record<string,any>) {
+    return this.storage.enqueueWrite(async () => {
+      const ws = await this.storage.loadForWrite();
+      const {projectId,stageId,taskId,action} = input;
+      const view = goalView(ws,projectId);
+      if (view.status !== 'active' || (stageId !== 'none' && !view.stages.some(s => s.id === stageId)))
+        throw new KernelApiError(400,'项目未激活或阶段不存在');
+      const day = dayStart(this.now());
+      const rows = scopeTasks(ws.tasks,ws.projects.find(p=>p.id===projectId)!,stageId,taskId);
+      if (taskId !== undefined && !rows.length) throw new KernelApiError(400,'待办未关联该阶段');
+      const preview = digest([day,view.revision,stageId,taskId,input.override === true]);
+      const results = rows.map(t => ({id:t.id,title:t.title,reason:skipReason(t,day,input.override === true)}));
+      const eligible = results.filter(r => !r.reason).length;
+      if (action === 'preview') return {preview,eligible,skipped:rows.length-eligible,results,message:rows.length?'':'无关联任务'};
+      const ticket = this.undo.get(input.undoId);
+      if (action === 'undo') {
+        if (!ticket || ticket.projectId !== projectId || ticket.stageId !== stageId)
+          throw new KernelApiError(409,'撤销已失效');
+      } else if (action !== 'apply' || preview !== input.preview) throw new KernelApiError(409,'请重新预览');
+      const changed:Task[] = [];
+      const output = [];
+      for (const before of action === 'undo' ? ticket!.rows : rows) {
+        const live = rows.find(t => t.id === before.id);
+        const reason = action === 'undo' ? (!live || live.status !== 'todo' || live.startDate !== ticket!.day || live.someday ? '排期或关联已变化' : '') : skipReason(before,day,input.override === true);
+        if (reason || !live) { output.push({id:before.id,reason}); continue; }
+        try {
+          const task = {...live,updated:Math.max(live.updated+1,this.now()),startDate:action === 'undo'?before.startDate:day,someday:action === 'undo'?before.someday:false};
+          await this.storage.patchTasks(ws,[{task,changedFields:new Set(['startDate','someday']),notesChanged:false}]);
+          changed.push(before);
+          output.push({id:before.id,ok:true});
+        } catch (e) {output.push({id:before.id,error:String(e)});}
+      }
+      const undoId = changed.length && action === 'apply' ? genUUID() : undefined;
+      if (undoId) this.undo.set(undoId,{day,projectId,stageId,rows:changed});
+      if (action === 'undo') this.undo.delete(input.undoId);
+      if (changed.length) await this.notify(action,['tasks'],changed.map(t => t.id));
+      return {changed:changed.length,results:output,undoId};
     });
   }
 
@@ -683,6 +848,8 @@ export class ThingsAgentService {
         }
       }
 
+      if ('goalStageId' in input || 'stageId' in input)
+        throw new KernelApiError(400,'阶段关联请使用 things_update_project_goal');
       if (input.notes !== undefined) {
         if (typeof input.notes !== 'string') throw new KernelApiError(400, 'notes 必须为字符串');
         if (input.notes !== (updated.notes || '')) {
@@ -904,6 +1071,10 @@ export class ThingsAgentService {
         }
       }
 
+      if ((updated.projectId !== existing.projectId || changedFields.has('headingId')) && updated.goalStageId) {
+        delete updated.goalStageId;
+        changedFields.add('goalStageId');
+      }
       const moveToActive = isOriginallyArchived && updated.status === 'todo';
       const recurrenceRows = transitionedToDone ? this.buildRecurringOccurrence(ws, updated, nowTs) : [];
       if (recurrenceRows.length) {

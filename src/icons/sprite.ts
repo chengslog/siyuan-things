@@ -105,6 +105,12 @@ export const ICON_SPRITE = `
         <path d="M511.733453 854.773247c-288.706387-40.785896-342.169395 38.103017-342.169395 38.103017C260.239204 974.396855 380.200732 1023.999386 511.733453 1023.999386c176.609174 0 332.328761-89.415626 424.365825-225.453945 0 0.39936-135.659439 97.003462-424.365825 56.217566z" style="fill:#FFFFFF" fill-opacity=".16" opacity=".6"/>
         <path d="M501.001939 278.650713c4.874237-2.877438 12.718072-2.908158 17.65375 0l230.655861 136.109998c4.894717 2.867198 4.935677 7.516155 0 10.424314L518.655689 561.284783c-4.884477 2.887678-12.718072 2.918398-17.66399 0L270.335838 425.174785c-4.884477-2.867198-4.935677-7.516155 0-10.424314l230.655861-136.089518z m17.63327 47.267811c-4.863997-2.867198-12.799992-2.846718-17.61279 0l-150.589349 88.852427c-4.863997 2.867198-4.812797 7.557115 0 10.393594l150.589349 88.852427c4.863997 2.867198 12.799992 2.856958 17.61279 0l150.579109-88.852427c4.863997-2.867198 4.812797-7.546875 0-10.383354l-150.579109-88.872907v0.01024z m208.025475 178.278293a20.357108 20.357108 0 1 1 20.479988 35.194859L531.035841 665.169521c-11.202553 6.512636-26.869744 6.533116-38.113257 0L276.787034 539.391676a20.357108 20.357108 0 1 1 20.479988-35.194859l205.885316 119.807929c4.874237 2.836478 12.728312 2.856958 17.63327 0l205.885316-119.818169z m0 91.617226a20.357108 20.357108 0 1 1 20.479988 35.194858L531.035841 756.786746c-11.202553 6.512636-26.869744 6.533116-38.113257 0L276.787034 631.008901a20.357108 20.357108 0 1 1 20.479988-35.194858l205.885316 119.807928c4.874237 2.836478 12.728312 2.867198 17.63327 0l205.885316-119.807928z" style="fill:#FFFFFF"/>
       </symbol>
+      <symbol id="iconThingsForward" viewBox="0 0 16 16">
+        <path d="M6 3l5 5-5 5" style="fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round"/>
+      </symbol>
+      <symbol id="iconThingsMenuArrow" viewBox="0 0 14 14">
+        <path d="M2 4H12L7 10Z" fill="currentColor" stroke="none"/>
+      </symbol>
       <symbol id="iconThingsAdd" viewBox="0 0 32 32">
         <path transform="translate(2 -2)" d="M16 4v12h12v4H16v12h-4V20H0v-4h12V4h4z"/>
       </symbol>
@@ -190,6 +196,12 @@ export const ICON_SPRITE = `
       <symbol id="iconThingsCopy" viewBox="0 0 24 24">
         <rect x="8" y="8" width="13" height="13" rx="2" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>
         <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>
+      </symbol>
+      <symbol id="iconThingsRepeat" viewBox="0 0 24 24">
+        <path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>
+      </symbol>
+      <symbol id="iconThingsTrash" viewBox="0 0 24 24">
+        <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>
       </symbol>
       <symbol id="iconThingsX" viewBox="0 0 24 24">
         <path d="M18 6 6 18" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>

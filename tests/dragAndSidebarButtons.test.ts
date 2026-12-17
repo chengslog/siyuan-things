@@ -282,7 +282,12 @@ test('TaskCard handleBlur does not prematurely submit or cancel while a portaled
   const context = execute(taskCard.slice(start, end), {
     mode: 'create',
     mobile: false,
-    isInteracting: false,
+    internalPress: false,
+    composing: false,
+    isCreating: false,
+    pendingCreateGroup: null,
+    blurTimer: undefined,
+    clearTimeout() { timerFn = null; },
     createOnBlur: true,
     destroyed: false,
     showDatePicker: true,
@@ -293,7 +298,7 @@ test('TaskCard handleBlur does not prematurely submit or cancel while a portaled
     title: 'Draft task',
     notes: '',
     checklist: [],
-    cardEl: { contains: () => false },
+    cardEl: { contains: () => false, closest: () => null },
     document: { activeElement: { closest: () => null } },
     setTimeout(fn: () => void) { timerFn = fn; },
     handleCreate() { created++; },
@@ -318,4 +323,43 @@ test('TaskCard handleBlur does not prematurely submit or cancel while a portaled
   context.handleBlur({});
   timerFn?.();
   assert.equal(created, 1);
+  context.title = ' ';
+  context.handleBlur({});
+  timerFn?.();
+  assert.equal(cancelled, 1);
+  context.composing = true;
+  context.handleBlur({});
+  timerFn?.();
+  assert.equal(cancelled, 1);
+});
+
+test('an unfocused creator ignores its opener and picker, then dismisses once on an outside click', () => {
+  const card = readFileSync(new URL('../src/components/TaskCard.svelte', import.meta.url), 'utf8');
+  const listeners = new Map<string, (event: any) => void>();
+  const events: string[] = [];
+  const context = execute(card.slice(card.indexOf('  let composing = false;'), card.indexOf('</script>')), {
+    document: {
+      addEventListener(key: string, fn: (event: any) => void) { listeners.set(key, fn); },
+      removeEventListener(key: string) { listeners.delete(key); },
+    },
+    cardEl: { contains: () => false, closest: () => null },
+    destroyed: false, isCreating: false, pendingCreateGroup: null,
+    title: '', notes: '', checklist: [], clearTimeout,
+    dispatch(name: string) { events.push(name); },
+    handleCreate() { events.push('submit'); },
+  });
+  const destroy = context.watchCreateDismissal();
+  const outside = { detail: 1, button: 0, isPrimary: true, target: { closest: () => null } };
+  const picker = { ...outside, target: { closest: (s: string) => s === '.task-card__dropdown' } };
+  listeners.get('click')!(outside);
+  listeners.get('pointerdown')!(picker);
+  listeners.get('pointerup')!(picker);
+  listeners.get('click')!(picker);
+  assert.deepEqual(events, []);
+  listeners.get('pointerdown')!(outside);
+  listeners.get('pointerup')!(outside);
+  listeners.get('click')!(outside);
+  assert.deepEqual(events, ['cancel']);
+  destroy();
+  assert.equal(listeners.size, 0);
 });

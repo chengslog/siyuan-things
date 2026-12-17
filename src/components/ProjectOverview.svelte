@@ -186,7 +186,7 @@
             on:click={(e) => toggleStatusMenu(e, p)}
           >
             <span class="projects-ov__status-label">{STATUS_LABELS[p.status]}</span>
-            <span class="projects-ov__status-arrow">▾</span>
+            <Icon name="iconThingsMenuArrow" size={14} />
             {#if statusMenuProjectId === p.id}
               <div class="projects-ov__status-menu task-card__dropdown--right" on:click|stopPropagation use:statusPosition>
                 {#each GROUPS as opt}
@@ -447,11 +447,6 @@
       white-space: nowrap;
     }
 
-    &__status-arrow {
-      font-size: 10px;
-      line-height: 1;
-      opacity: 0.72;
-    }
 
     &__status-menu {
       position: absolute;

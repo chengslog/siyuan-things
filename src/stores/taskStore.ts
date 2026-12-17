@@ -346,6 +346,7 @@ export class TaskStore extends BaseStore<Task> {
       repeatRule: partial.repeatRule,
       recurrenceSourceId: partial.recurrenceSourceId,
       projectId: partial.projectId,
+      goalStageId: partial.goalStageId,
       areaId: partial.areaId,
       parentId: partial.parentId,
       headingId: partial.headingId,
@@ -363,6 +364,8 @@ export class TaskStore extends BaseStore<Task> {
     const task = this.items.get(id);
     if (!task) return undefined;
     const native = usesNativeStorage(this.plugin);
+    if ('projectId' in changes && changes.projectId !== task.projectId)
+      changes = { ...changes, goalStageId: undefined };
 
     const updated = {
       ...task,
@@ -412,6 +415,7 @@ export class TaskStore extends BaseStore<Task> {
         }
       }
       if (!changed) continue;
+      if (next.projectId !== task.projectId) delete next.goalStageId;
       next.updated = now;
       this.items.set(id, next);
     }
@@ -424,6 +428,9 @@ export class TaskStore extends BaseStore<Task> {
    */
   async updateTasksBatch(patches: Array<{ id: string; changes: Partial<Task> }>): Promise<void> {
     if (patches.length === 0) return;
+    patches = patches.map(({id,changes}) => ({id,changes:
+      'projectId' in changes && changes.projectId !== this.get(id)?.projectId
+        ? {...changes,goalStageId:undefined} : changes}));
     await this.batch(() => {
       this.applyTaskChangesLocally(patches);
     }, patches.map(({ id, changes }) => ({ id, fields: Object.keys(changes) })));

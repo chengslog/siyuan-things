@@ -26,6 +26,7 @@ export interface Task {
 
   // 组织
   projectId?: string;
+  goalStageId?: string;
   areaId?: string;
   parentId?: string;     // 父任务 ID（子任务）
   headingId?: string;    // 项目内标题分组
@@ -49,7 +50,23 @@ export interface ProjectHeading {
   collapsed?: boolean;
 }
 
+export interface GoalStage {
+  headingId?: string;
+  archived?: boolean;
+  standalone?: boolean;
+  id: string;
+  name: string;
+  condition: string;
+  result?: string;
+}
+
+export interface ProjectGoal {
+  title: string;
+  stages: GoalStage[];
+}
+
 export interface Project {
+  goal?: ProjectGoal;
   id: string;
   name: string;
   notes: string;

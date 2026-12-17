@@ -152,6 +152,9 @@
     const detail = (event as CustomEvent).detail || {};
     if (!detail.view) return;
     showTasks(detail.view as ViewType, detail.viewId, detail.searchQuery || "");
+    if (detail.view === 'project' && detail.taskId) {
+      window.dispatchEvent(new CustomEvent('things-reveal-project-task', { detail }));
+    }
   }
 
   onMount(() => {
@@ -190,7 +193,7 @@
               {#if counts[item.view]}
                 <span class="mobile-things__count">{counts[item.view]}</span>
               {/if}
-              {#if item.view !== "search"}<svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconRight" /></svg>{/if}
+              {#if item.view !== "search"}<svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconThingsForward" /></svg>{/if}
             </button>
           {/each}
         </section>
@@ -209,7 +212,7 @@
           <div class="mobile-things__nav-row mobile-things__nav-row--child" data-sort-id={project.id} data-sort-group="project" role="button" tabindex="0" on:click={() => showTasks("project", project.id)} on:keydown={(event) => event.key === "Enter" && showTasks("project", project.id)}>
             <svg class="mobile-things__nav-icon" aria-hidden="true"><use xlink:href="#iconThingsFolder" /></svg>
             <span class="mobile-things__nav-label" title={project.name}>{project.name}</span>
-            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconRight" /></svg>
+            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconThingsForward" /></svg>
           </div>
         {/each}
       </section>
@@ -227,7 +230,7 @@
           <div class="mobile-things__nav-row mobile-things__nav-row--child" data-sort-id={area.id} data-sort-group="area" role="button" tabindex="0" on:click={() => showTasks("area", area.id)} on:keydown={(event) => event.key === "Enter" && showTasks("area", area.id)}>
             <svg class="mobile-things__nav-icon" aria-hidden="true"><use xlink:href="#iconThingsLayers" /></svg>
             <span class="mobile-things__nav-label" title={area.name}>{area.name}</span>
-            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconRight" /></svg>
+            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconThingsForward" /></svg>
           </div>
         {/each}
       </section>
@@ -255,7 +258,7 @@
           >
             <span class="mobile-things__tag-dot" style:background-color={row.tag.color || "var(--b3-theme-primary)"}></span>
             <span class="mobile-things__nav-label" title={row.tag.name}>{row.tag.name}</span>
-            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconRight" /></svg>
+            <svg class="mobile-things__chevron" aria-hidden="true"><use xlink:href="#iconThingsForward" /></svg>
           </div>
         {/each}
       </section>
@@ -433,8 +436,8 @@
 
     &__chevron {
       flex: 0 0 auto;
-      width: 15px !important;
-      height: 15px !important;
+      width: 16px !important;
+      height: 16px !important;
       color: var(--b3-theme-on-surface-light) !important;
       opacity: .65;
     }

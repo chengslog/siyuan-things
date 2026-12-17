@@ -166,7 +166,7 @@ async function handleMcpMessage(
         name: meta.name || 'siyuan-things',
         version: meta.version,
       },
-      instructions: 'SiYuan Things GTD task manager. Call things_get_context before creating or filtering tasks when assigning projects, areas, or tags. Only read, create, update, and complete actions are permitted; delete is disabled.',
+      instructions: 'SiYuan Things GTD task manager. Call things_get_context before creating or filtering tasks when assigning projects, areas, or tags. Task creation only proposes drafts. Stage plans require empty-by-default user selection and explicit per-stage confirmation in Things. Never split or bypass review. Delete is disabled.',
     });
   }
 
@@ -291,6 +291,9 @@ export function createThingsHttpHandler(service: ThingsAgentService, meta: Route
             skill: `/plugin/private/${meta.name}/skill`,
             installPs1: `/plugin/private/${meta.name}/install.ps1`,
             installSh: `/plugin/private/${meta.name}/install.sh`,
+            goal: `/plugin/private/${meta.name}/api/v1/goal`,
+            drafts: `/plugin/private/${meta.name}/api/v1/drafts`,
+            schedule: `/plugin/private/${meta.name}/api/v1/goal/today`,
             context: `/plugin/private/${meta.name}/api/v1/context`,
             tasks: `/plugin/private/${meta.name}/api/v1/tasks`,
             projects: `/plugin/private/${meta.name}/api/v1/projects`,
@@ -308,6 +311,17 @@ export function createThingsHttpHandler(service: ThingsAgentService, meta: Route
           { Allow: ['GET, POST, PATCH, PUT'] },
         );
       }
+
+      if (path === '/api/v1/drafts' && method === 'GET')
+        return jsonResponse(200,await service.drafts(firstQuery(request.url?.query,'id')));
+      if (path === '/api/v1/drafts' && method === 'POST')
+        return jsonResponse(202,await service.propose(await readJsonBody(request,{requireObject:true})));
+      if (path === '/api/v1/goal' && method === 'GET')
+        return jsonResponse(200,await service.getGoal(firstQuery(request.url?.query,'projectId') || ''));
+      if (path === '/api/v1/goal' && method === 'PATCH')
+        return jsonResponse(200,await service.updateGoal(await readJsonBody(request,{requireObject:true})));
+      if (path === '/api/v1/goal/today' && method === 'POST')
+        return jsonResponse(200,await service.scheduleStage(await readJsonBody(request,{requireObject:true})));
 
       // ── GET /api/v1/context ──
       if (method === 'GET' && path === '/api/v1/context') {
@@ -337,7 +351,7 @@ export function createThingsHttpHandler(service: ThingsAgentService, meta: Route
       // ── POST /api/v1/tasks ──
       if (method === 'POST' && path === '/api/v1/tasks') {
         const body = await readJsonBody(request, { requireObject: true });
-        return jsonResponse(201, await service.createTask(body));
+        return jsonResponse(202, await service.propose(body,true));
       }
 
       // ── /api/v1/tasks/:id[/complete|/update] ──

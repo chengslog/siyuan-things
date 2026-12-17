@@ -766,3 +766,24 @@ test('read-only note preflight detects native same-field conflicts and does not 
   await env.repo.preflightSnapshot(desired, base);
   assert.equal(env.writes(), writes);
 });
+
+test('project goals and task stage links survive native project and incremental task writes', async () => {
+  const env = setup(2), source = empty();
+  source.projects = [{ id: 'p', name: 'Project', status: 'active', notes: '', order: 0,
+    created: 1700000000123, updated: 1700000000456, headings: [{ id: 'h', title: 'Group', order: 0 }] }];
+  source.tasks = [task('one', { projectId: 'p', headingId: 'h' })];
+  await env.repo.import(source);
+  const base = await env.repo.load(), desired = clone(base);
+  const goal = { title: 'Goal', stages: [{ id: 's', name: 'Stage', condition: 'Review' }] };
+  desired.projects[0].goal = goal;
+  await env.repo.saveSnapshot(desired, base);
+  const next = await env.repo.load(), linked = clone(next);
+  linked.tasks[0].goalStageId = 's';
+  const write = await env.repo.prepareIncrementalWrite(next, linked);
+  await write.save(linked, next);
+  const saved = await env.repo.load();
+  assert.deepEqual(saved.projects[0].goal, goal);
+  assert.deepEqual(saved.projects[0].headings, base.projects[0].headings);
+  assert.equal(saved.tasks[0].goalStageId, 's');
+  assert.equal(saved.tasks[0].headingId, 'h');
+});

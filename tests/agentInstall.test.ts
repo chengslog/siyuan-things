@@ -32,6 +32,10 @@ test('Windows PowerShell installs the skill and updates only the Things MCP serv
   const home = mkdtempSync(join(tmpdir(), 'things-ps-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.codex'));
+  for (const dir of ['.agents','.codex']) {
+    mkdirSync(join(home,dir,'skills/siyuan-things'),{recursive:true});
+    writeFileSync(join(home,dir,'skills/siyuan-things/SKILL.md'),'obsolete');
+  }
   const config = join(home, '.codex', 'config.toml');
   writeFileSync(config, '[mcp_servers.siyuan-things]\nurl = "old"\n[other]\nkeep = true\n');
   const requests: string[] = [];
@@ -64,4 +68,19 @@ test('Windows PowerShell installs the skill and updates only the Things MCP serv
     assert.equal(readFileSync(join(home, dir, 'skills/siyuan-things/SKILL.md'), 'utf8'),
       CODEX_SKILL_MARKDOWN.replaceAll('http://127.0.0.1:6806', base));
   }
+});
+
+test('repository installer updates both isolated skill copies', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'things-node-'));
+  t.after(() => rmSync(home, { recursive:true, force:true }));
+  const files = ['.agents','.codex'].map(dir => join(home,dir,'skills/siyuan-things'));
+  for (const dir of files) {
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,'SKILL.md'),'obsolete');
+  }
+  const env = {...process.env,HOME:home,USERPROFILE:home};
+  const check = await promisify(execFile)(process.execPath,['-p','require("os").homedir()'],{env});
+  assert.equal(check.stdout.trim(),home);
+  await promisify(execFile)(process.execPath,['scripts/install-codex-skill.mjs','--skip-mcp'],{env});
+  for (const dir of files) assert.equal(readFileSync(join(dir,'SKILL.md'),'utf8').replaceAll('\r\n','\n'),CODEX_SKILL_MARKDOWN);
 });

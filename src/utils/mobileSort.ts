@@ -31,6 +31,8 @@ export function mobileSort(node: HTMLElement, options: Options) {
       scroll: true, scrollSensitivity: 48, scrollSpeed: 8, bubbleScroll: true,
       ghostClass: 'things-sort-ghost', chosenClass: 'things-sort-chosen', fallbackClass: 'things-sort-fallback',
       filter: (event, target) => {
+        // A tap on list whitespace has no draggable ancestor.
+        if (!target) return true;
         const point = (event as TouchEvent).touches?.[0];
         return !!target.closest(options.handle ? 'input,textarea' : 'input,textarea,button,.task-card.is-expanded,.task-card.is-create') ||
           !!point && (point.clientX < 28 || point.clientX > innerWidth - 28);

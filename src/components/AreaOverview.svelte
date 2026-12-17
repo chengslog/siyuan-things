@@ -1,7 +1,9 @@
 <script lang="ts">
+  import NoteBanner from "./NoteBanner.svelte";
   /**
    * 区域总览：全部区域一览（项目数/待办数 + 备注摘要），点击进区域页。
    */
+  import EntityNotes from "./EntityNotes.svelte";
   import type { StoreManager } from "@/stores";
   import type { Area } from "@/types";
   import { Icon } from "@/icons";
@@ -42,27 +44,33 @@
     {@const pCount = projectCount(area)}
     {@const tCount = taskCount(area)}
     {@const preview = notePreview(area)}
-    <button
-      class="areas-ov__row"
+    <div class="areas-ov__item"
       animate:thingsFlip={{ duration: 200 }}
       transition:cardCollapse|local={{ duration: 170 }}
-      on:click={() => open(area)}
     >
-      <Icon name="iconThingsArea" size={18} />
-      <div class="areas-ov__main">
-        <span class="areas-ov__name">{area.name}</span>
-        {#if preview}
-          <span class="areas-ov__note">{preview}</span>
-        {/if}
-      </div>
-      <div class="areas-ov__meta">
-        {#if pCount > 0}
-          <span class="areas-ov__pill">{pCount} 项目</span>
-        {/if}
-        <span class="areas-ov__pill" class:is-active={tCount > 0}>{tCount} 待办</span>
-      </div>
-      <span class="areas-ov__chevron" aria-hidden="true">›</span>
-    </button>
+      <button class="areas-ov__row" type="button" on:click={() => open(area)}>
+        <Icon name="iconThingsArea" size={18} />
+        <div class="areas-ov__main">
+          <span class="areas-ov__name">{area.name}</span>
+          {#if area.notes?.trim()}
+            <span class="areas-ov__note"><NoteBanner quiet />{preview || "查看备注"}</span>
+          {/if}
+        </div>
+        <div class="areas-ov__meta">
+          {#if pCount > 0}
+            <span class="areas-ov__pill">{pCount} 项目</span>
+          {/if}
+          <span class="areas-ov__pill" class:is-active={tCount > 0}>{tCount} 待办</span>
+        </div>
+        <span class="areas-ov__chevron" aria-hidden="true"><Icon name="iconThingsForward" size={16} /></span>
+      </button>
+      {#if !area.notes?.trim()}
+        <div class="areas-ov__add">
+          <EntityNotes compact entityId={area.id} placeholder="添加区域备注" editPlaceholder="写点区域说明或长期参考…"
+            onSave={async (notes) => { await store.areas.updateArea(area.id, { notes }); }} />
+        </div>
+      {/if}
+    </div>
   {:else}
     <div class="areas-ov__empty">还没有区域——用侧边栏「区域」旁的 ＋ 创建</div>
   {/each}
@@ -114,7 +122,12 @@
       white-space: nowrap;
     }
 
+    &__add { margin: 0 12px 8px 40px; }
+
     &__note {
+      position: relative;
+      isolation: isolate;
+      line-height: 26px;
       font-size: 12px;
       color: var(--b3-theme-on-surface-light);
       overflow: hidden;

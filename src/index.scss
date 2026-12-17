@@ -497,7 +497,9 @@ html[data-theme-mode="dark"] body.things-mobile-page-open {
     justify-content: center;
     color: var(--b3-theme-on-surface-light);
     opacity: 0;
-    visibility: hidden;
+    padding: 0;
+    border: 0;
+    background: transparent;
     pointer-events: none;
     transition:
       opacity var(--things-transition-fast),
@@ -506,8 +508,8 @@ html[data-theme-mode="dark"] body.things-mobile-page-open {
       color var(--things-transition-fast);
 
     svg {
-      width: 11px;
-      height: 11px;
+      width: 16px;
+      height: 16px;
       fill: currentColor;
       display: block;
     }
@@ -524,6 +526,10 @@ html[data-theme-mode="dark"] body.things-mobile-page-open {
       outline: none;
       box-shadow: var(--things-focus-ring);
     }
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    &__add { opacity: 1; pointer-events: auto; }
   }
 
   &__header:hover &__add,
@@ -1508,6 +1514,8 @@ body.things-is-dragging * {
 
 // 侧边栏交互行（区域/项目/标签通用）：常态显示轻量未完成任务数，悬停让位给重命名/删除操作
 .things-nav-row {
+  position: relative;
+  &:has(.things-nav-row__input) :is(.things-nav-row__edit,.things-nav-row__del) { display: none; }
   // 双击改名输入框
   &__input {
     flex: 1;
@@ -1549,8 +1557,28 @@ body.things-is-dragging * {
   }
 
   // 删除按钮：常态收起释放标题空间，悬停行时显示；点击弹出确认对话框
+  &__del, &__edit {
+    display: flex;
+    position: absolute;
+    right: 0;
+    border: 0;
+    background: transparent;
+    opacity: 0;
+    pointer-events: none;
+    svg { width: 16px; height: 16px; display: block; }
+    &:focus-visible { box-shadow: var(--things-focus-ring); }
+  }
+  @media (hover: none), (pointer: coarse) {
+    &:not(:has(.things-nav-row__input)) :is(.things-nav-row__edit, .things-nav-row__del) {
+      position: static;
+      opacity: 1;
+      pointer-events: auto;
+      min-width: 30px;
+      height: 30px;
+    }
+  }
+
   &__del {
-    display: none;
     align-items: center;
     justify-content: center;
     min-width: 20px;
@@ -1578,7 +1606,6 @@ body.things-is-dragging * {
 
   // ✎ 改名按钮：悬停行时出现
   &__edit {
-    display: none;
     align-items: center;
     justify-content: center;
     min-width: 20px;
@@ -1595,10 +1622,7 @@ body.things-is-dragging * {
       background-color var(--things-transition-fast),
       color var(--things-transition-fast);
 
-    svg {
-      width: 11px;
-      height: 11px;
-    }
+
 
     &:hover {
       background: var(--things-accent-soft);
@@ -1606,14 +1630,16 @@ body.things-is-dragging * {
     }
   }
 
-  &:hover .things-nav-row__count,
+  &:is(:hover,:focus-within) .things-nav-row__count,
   &:has(.things-nav-row__input) .things-nav-row__count {
     display: none;
   }
 
-  &:hover:not(:has(.things-nav-row__input)) .things-nav-row__del,
-  &:hover:not(:has(.things-nav-row__input)) .things-nav-row__edit {
-    display: flex;
+  &:is(:hover,:focus-within):not(:has(.things-nav-row__input)) .things-nav-row__del,
+  &:is(:hover,:focus-within):not(:has(.things-nav-row__input)) .things-nav-row__edit {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
     animation: things-nav-action-in 130ms var(--things-ease);
   }
 

@@ -1,3 +1,4 @@
+import { projectSections, projectBody, replaceProjectBody } from '../utils/projectGoals.ts';
 import type { Plugin } from 'siyuan';
 import type { Project, ProjectHeading } from '@/types';
 import { BaseStore } from './base.ts';
@@ -25,6 +26,7 @@ export class ProjectStore extends BaseStore<Project> {
       updated: now,
       order: partial.order ?? this.getNextOrder(),
       headings: partial.headings || [],
+      goal: partial.goal,
       groupOrder: partial.groupOrder,
       collapsedGroups: partial.collapsedGroups,
     };
@@ -39,7 +41,7 @@ export class ProjectStore extends BaseStore<Project> {
     const project = this.items.get(id);
     if (!project) return undefined;
 
-    const updated: Project = {
+    const merged: Project = {
       ...project,
       ...changes,
       id: project.id,
@@ -47,6 +49,7 @@ export class ProjectStore extends BaseStore<Project> {
       updated: Date.now(),
     };
 
+    const updated = changes.notes === undefined ? merged : replaceProjectBody(merged, changes.notes);
     await this.update(updated);
     return updated;
   }
@@ -59,23 +62,35 @@ export class ProjectStore extends BaseStore<Project> {
   }
 
   /**
-   * 添加标题分组
+   * Preserve legacy stage identities on explicit category edits only.
    */
+  private prepareSections(project: Project) {
+    const sections = projectSections(project);
+    for (const s of project.goal?.stages || []) {
+      const h = sections.find(h => h.stageId === s.id);
+      if (h) s.headingId = h.id;
+
+    }
+    for (const h of sections) {
+      if (!project.headings.some(x => x.id === h.id))
+        project.headings.push({id:h.id,title:h.title,order:h.order});
+    }
+  }
+
   async addHeading(projectId: string, title: string): Promise<ProjectHeading | undefined> {
     const project = this.items.get(projectId);
     if (!project) return undefined;
+    this.prepareSections(project);
 
     const heading: ProjectHeading = {
       id: genUUID(),
       title,
-      order: 0,
+      order: project.headings.reduce((max, h) => Math.max(max, h.order), -1) + 1,
     };
 
     const previousOrder = this.getGroupOrder(project);
-    project.headings.unshift(heading);
-    project.headings.forEach((item, index) => { item.order = index; });
-    // 新建分组固定插入最上方；"none"（进行中）仍保留原来的相对位置。
-    project.groupOrder = [heading.id, ...previousOrder];
+    project.headings.push(heading);
+    project.groupOrder = [...previousOrder, heading.id];
     project.updated = Date.now();
     await this.update(project);
     return heading;
@@ -87,6 +102,7 @@ export class ProjectStore extends BaseStore<Project> {
   async updateHeading(projectId: string, headingId: string, title: string): Promise<void> {
     const project = this.items.get(projectId);
     if (!project) return;
+    this.prepareSections(project);
 
     const heading = project.headings.find(h => h.id === headingId);
     if (heading) {
@@ -100,6 +116,10 @@ export class ProjectStore extends BaseStore<Project> {
   deleteHeadingLocally(projectId: string, headingId: string): boolean {
     const project = this.items.get(projectId);
     if (!project) return false;
+    this.prepareSections(project);
+    for (const s of project.goal?.stages || []) {
+      if (s.headingId === headingId || (project.headings.length===1 && !s.headingId)) s.archived = true;
+    }
     project.headings = project.headings.filter(h => h.id !== headingId);
     project.groupOrder = this.getGroupOrder(project).filter(id => id !== headingId);
     project.updated = Date.now();
@@ -131,6 +151,7 @@ export class ProjectStore extends BaseStore<Project> {
   async setHeadingCollapsed(projectId: string, headingId: string, collapsed: boolean): Promise<void> {
     const project = this.items.get(projectId);
     if (!project) return;
+    if (projectSections(project).length > project.headings.length) this.prepareSections(project);
 
     const heading = project.headings.find(h => h.id === headingId);
     if (heading && heading.collapsed !== collapsed) {
@@ -146,6 +167,7 @@ export class ProjectStore extends BaseStore<Project> {
   async reorderHeadings(projectId: string, groupIds: string[]): Promise<void> {
     const project = this.items.get(projectId);
     if (!project) return;
+    if (projectSections(project).length > project.headings.length) this.prepareSections(project);
 
     const byId = new Map(project.headings.map(h => [h.id, h]));
     const validIds = new Set([...byId.keys(), 'none']);
@@ -204,7 +226,7 @@ export class ProjectStore extends BaseStore<Project> {
     const q = query.toLowerCase();
     return this.getAll().filter(p =>
       p.name.toLowerCase().includes(q) ||
-      p.notes.toLowerCase().includes(q)
+      projectBody(p).toLowerCase().includes(q)
     );
   }
 

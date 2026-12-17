@@ -138,6 +138,7 @@ export async function planTaskTransitions(snapshot: LegacySnapshot, observation:
           delete next.completedDate; delete next.recurrenceGeneratedAt; delete next.parentId;
           // Match the original Things repeat template: a new occurrence is not the old linked block.
           delete next.blockId;
+          delete next.goalStageId;
           if (task.startDate != null) next.startDate = nextRepeatTimestamp(task.startDate, task.repeatRule as RepeatRule);
           if (task.deadline != null) next.deadline = nextRepeatTimestamp(task.deadline, task.repeatRule as RepeatRule);
           if (task.startDate == null && task.deadline == null) next.startDate = nextRepeatTimestamp(task.completedDate, task.repeatRule as RepeatRule);

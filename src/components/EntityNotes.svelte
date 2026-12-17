@@ -1,7 +1,10 @@
 <script lang="ts">
+  import Disclosure from "@/icons/Disclosure.svelte";
+  import { showMessage } from "siyuan";
+  import NoteBanner from "./NoteBanner.svelte";
   /**
    * 项目 / 区域通用备注组件（Things 3 无框通透风）：
-   * - 常态无边框无底色，与标题/进度条严格左对齐；悬停柔和浮现浅底与右侧编辑按钮（预留右边距不撞字）。
+   * - 常态保留淡色插画，与标题/进度条严格左对齐；悬停柔和浮现浅底与右侧编辑按钮（预留右边距不撞字）。
    * - 超出阈值高度时使用 CSS 遮罩自然渐隐，并在正文下方常驻「展开全部 / 收起备注」切换按钮。
    * - 点击正文（排除链接与文本划选）或编辑按钮进入精致聚焦编辑卡片，支持 Markdown、图片粘贴/拖入及快捷键。
    */
@@ -10,6 +13,9 @@
   import { renderMarkdown } from "@/utils/markdown";
   import { uploadImage } from "@/utils/upload";
 
+  export let projectBanner = false;
+  export let compact = false;
+  export let embedded = false;
   export let entityId: string;
   export let notes: string = "";
   export let placeholder: string = "添加备注…";
@@ -20,6 +26,7 @@
 
   let editing = false;
   let draft = "";
+  let original = "";
   let expanded = false;
   let isOverflowing = false;
   let uploading = false;
@@ -87,7 +94,7 @@
   }
 
   function startEdit() {
-    draft = notes || "";
+    original = draft = notes || "";
     editing = true;
     tick().then(() => {
       textareaEl?.focus();
@@ -114,8 +121,9 @@
     if (!editing) return;
     const nextNotes = draft;
     clearOutsideListener();
-    if (nextNotes !== (notes || "")) {
+    if (nextNotes !== original) {
       try {
+        if (notes !== original) throw new Error("备注已变化，请复制草稿并重新编辑");
         await onSave(nextNotes);
       } catch (error) {
         showMessage(`保存备注失败：${(error as Error).message}`, 5000, "error");
@@ -228,11 +236,13 @@
   {#if editing}
     <div
       class="entity-notes__editor"
+      class:project-banner={projectBanner}
       bind:this={editorEl}
       on:mousedown|stopPropagation
       on:mouseup|stopPropagation
     >
       <textarea
+        aria-label={placeholder}
         class="entity-notes__textarea"
         bind:this={textareaEl}
         bind:value={draft}
@@ -267,10 +277,13 @@
   {:else if hasContent}
     <div
       class="entity-notes__read"
+      class:project-banner={projectBanner}
       on:mousedown|stopPropagation
       on:mouseup|stopPropagation
       on:click|stopPropagation={handleReadClick}
     >
+      {#if !embedded}<NoteBanner quiet {projectBanner} />{/if}
+      {#if projectBanner}<div class="entity-notes__caption">项目备注</div>{/if}
       <div
         class="entity-notes__md"
         class:is-collapsed={!expanded && isOverflowing}
@@ -294,44 +307,58 @@
           on:click|stopPropagation={() => (expanded = !expanded)}
         >
           <span>{expanded ? "收起备注" : "展开全部"}</span>
-          <svg
-            class="entity-notes__toggle-chevron"
-            class:is-expanded={expanded}
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M6 9l6 6 6-6" />
-          </svg>
+          <Disclosure {expanded} />
         </button>
       {/if}
     </div>
+  {:else if embedded}
+    <button type="button" class="add-note" on:click={startEdit}>{placeholder}</button>
   {:else}
-    <button
-      type="button"
-      class="entity-notes__empty"
-      on:mousedown|stopPropagation
-      on:mouseup|stopPropagation
-      on:click|stopPropagation={startEdit}
-    >
-      <Icon name="iconThingsNote" size={13} klass="entity-notes__empty-icon" />
-      <span>{placeholder}</span>
-    </button>
+    <NoteBanner {projectBanner} label={placeholder.replace(/…$/, "")} {compact} on:click={startEdit} />
   {/if}
 </div>
 
 <style lang="scss">
+  .add-note {
+    color: var(--b3-theme-on-surface);
+    font: inherit;
+    font-size: 13px;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 4px 0;
+  }
+  .add-note:hover { color: var(--things-accent-text); }
   .entity-notes {
     margin-top: 0;
 
-    // 读态：常态无框无底色，负边距 + 内边距让文字与上方标题/进度条严格 0px 左对齐，悬停柔和提亮且无位移
+    &__caption {
+      color: color-mix(in srgb, var(--b3-theme-on-background) 62%, #469a90);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 1px;
+      margin-bottom: 8px;
+    }
+
+    &__read.project-banner {
+      padding: 18px 20px;
+      background: var(--project-note-sky);
+
+      .entity-notes__md {
+        width: 68%;
+        padding-right: 0;
+        color: var(--b3-theme-on-background);
+      }
+
+      @container (max-width: 520px) {
+        padding: 16px 16px 58px;
+        .entity-notes__md { width: 100%; }
+      }
+    }
+
+    // 区域备注的读态仍与区域标题对齐。
     &__read {
+      isolation: isolate;
       position: relative;
       margin: 0 -10px;
       padding: 6px 10px;
@@ -339,7 +366,7 @@
       cursor: text;
       transition: background-color var(--things-transition-fast);
 
-      &:hover {
+      &:not(.project-banner):hover {
         background: var(--things-surface-subtle);
       }
     }
@@ -351,6 +378,7 @@
       font-size: 13.5px;
       line-height: 1.68;
       color: color-mix(in srgb, var(--b3-theme-on-background) 80%, var(--b3-theme-on-surface-light));
+      overflow-wrap: anywhere;
       word-break: break-word;
 
       &.is-collapsed {
@@ -568,47 +596,6 @@
       }
     }
 
-    &__toggle-chevron {
-      transition: transform var(--things-transition-fast);
-
-      &.is-expanded {
-        transform: rotate(180deg);
-      }
-    }
-
-    // 空态：极简无框左对齐入口
-    &__empty {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      margin: 0 -8px;
-      padding: 4px 8px;
-      border: none;
-      border-radius: var(--things-radius-sm);
-      background: transparent;
-      color: color-mix(in srgb, var(--b3-theme-on-surface-light) 78%, transparent);
-      font: inherit;
-      font-size: 13px;
-      line-height: 1.5;
-      cursor: pointer;
-      transition:
-        color var(--things-transition-fast),
-        background-color var(--things-transition-fast);
-
-      &:hover {
-        color: var(--b3-theme-on-surface);
-        background: var(--things-surface-subtle);
-      }
-
-      &:focus-visible {
-        outline: none;
-        box-shadow: var(--things-focus-ring);
-      }
-    }
-
-    :global(.entity-notes__empty-icon) {
-      opacity: 0.7;
-    }
 
     // 编辑态：自然浮起的聚焦卡片
     &__editor {

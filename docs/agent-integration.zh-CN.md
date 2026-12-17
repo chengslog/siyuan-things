@@ -4,6 +4,14 @@
 
 ---
 
+## 从 1.x 迁移
+
+**不兼容变更。** 外部智能体调用 `things_create_task` 或 `POST /api/v1/tasks` 时只提交草稿。HTTP 202 表示已受理，任务尚未保存。旧调用方应保留草稿 ID，提示用户到「今天 → 待确认计划」勾选确认，再查询 `savedIds` 并逐项核实。已有任务无需转换。升级后请重启思源，在「Things 设置 → 外部智能体」重新复制并执行安装命令，更新两处 Skill，重启 Codex 并重连 MCP。
+
+先检查 `/status` 的 `storage.goalApiVersion` 和 `storage.draftApiVersion` 均为 1。原有无人值守脚本需增加待确认状态。每个请求使用稳定的 `requestId`，超时重试时保持内容和 ID 不变。多项计划用 `POST /api/v1/drafts`，涉及阶段时先读取目标，再传入项目 ID、最新 revision 和每项的 stageId。每个阶段默认空选，仅确认当前阶段选中的任务。聊天回复不能代替插件内确认。
+
+用 `things_list_drafts` 或 `GET /api/v1/drafts?id=草稿ID` 获取已保存 ID，通过 `things_get_task` 核对实际任务。草稿 24 小时过期，冲突或过期时先核对已存项，避免重复创建。详见 [Skill](./codex-skill/siyuan-things/SKILL.md)。
+
 ## 最快方式：一键安装 Skill + 配置 Codex MCP（推荐）
 
 ### 方法 A：在 Things 设置里点一下（最省事）
@@ -51,6 +59,25 @@ http_headers = { Authorization = "Token 替换成你的思源API_Token" }
 
 ## 日常使用示例（直接对 Codex 说）
 
+### 添加任务时如何确认
+
+| 你对 Codex 说 | Skill 的处理方式 |
+|---|---|
+| 「在 Things 里记一下明天交水费」 | 直接提交单项草稿。 |
+| 「把这份会议纪要整理成 Things 待办」 | 逐项显示进度、标题和相关日期，等你选择后再提交草稿。 |
+| 「把下面这些任务全部添加到 Things」 | 按清单提交待确认计划。 |
+| 「只列出计划，先别添加」 | 仅展示草稿。 |
+
+支持点选的客户端会一次显示一张任务选择卡。选中「今天」「明天」「某天」或「暂不排期」并提交，只为当前项准备草稿，仍需在 Things 中确认保存，无需打字确认。默认选中但未提交时不会保存。
+
+点「另选日期」可以选其他日期，点「修改任务」可先调整内容，点「跳过」不会写入。在「更多操作」中可以暂停，或选「剩下的全部确认」为非阶段任务一次提交剩余草稿。已跳过的任务不会补加。
+
+自定义日期或改写标题时可能需要输入文字。客户端不支持点选时，回复当前菜单的选项编号即可。
+
+这是 Codex Skill 的对话行为。已经安装过 Skill 的用户需要更新本机的 `SKILL.md` 并重新打开 Codex。聊天点选不能代替插件内确认。
+
+### 其他常用指令
+
 - 「帮我在 Things 里记个任务：明天下午 3 点提交方案，归到「品牌筹备」，打上「重要」标签，子任务：核对报价、导出 PDF」
 - 「看看我 Things 里今天有哪些待办」
 - 「把『核对 Logo 来源』这个任务标为完成」
@@ -69,21 +96,26 @@ http_headers = { Authorization = "Token 替换成你的思源API_Token" }
 
 ---
 
-## 暴露的 8 个 MCP 工具与私有 HTTP 接口
+## 暴露的 MCP 工具与私有 HTTP 接口
 
 | MCP 工具名 | 对应 HTTP 接口 | 权限 | 说明 |
 |---|---|---|---|
 | `things_get_context` | `GET /api/v1/context` | 只读 | 获取今日日期、视图统计、全部区域/项目（含分组）/标签 |
 | `things_list_tasks` | `GET /api/v1/tasks` | 只读 | 按视图/项目/区域/标签/关键词查询任务（含子任务） |
 | `things_get_task` | `GET /api/v1/tasks/:id` | 只读 | 查看单条任务完整详情与子任务 |
-| `things_create_task` | `POST /api/v1/tasks` | 写入 | 新建任务（按名/ID 匹配分类、自然日期、子任务清单） |
+| `things_create_task` | `POST /api/v1/tasks` | 写入 | 提交待确认草稿（按名/ID 匹配分类、自然日期、子任务清单） |
 | `things_update_task` | `PATCH /api/v1/tasks/:id` | 写入 | 修改任意字段、追加备注、增删标签、增改子任务 |
 | `things_complete_task` | `POST /api/v1/tasks/:id/complete` | 写入 | 完成或重新打开任务，可选同步完成子任务 |
 | `things_create_project` | `POST /api/v1/projects` | 写入 | 新建项目 |
 | `things_create_tag` | `POST /api/v1/tags` | 写入 | 新建标签（同名幂等返回） |
+| `things_get_project_goal` | `GET /api/v1/goal` | 只读 | 查看目标和阶段进度 |
+| `things_update_project_goal` | `PATCH /api/v1/goal` | 写入 | 更新目标或新增阶段 |
+| `things_propose_plan` | `POST /api/v1/drafts` | 草稿 | 提交计划 |
+| `things_list_drafts` | `GET /api/v1/drafts` | 只读 | 核对保存结果 |
+| `things_schedule_stage` | `POST /api/v1/goal/today` | 排期 | 预览、应用或撤销今天的安排 |
 
 额外辅助端点（均在 `/plugin/private/siyuan-things` 下）：
 - `GET /status` — 健康检查与存储模式
 - `GET /skill` — 原始 `SKILL.md` 内容
 - `GET /install.ps1` / `GET /install.sh` — Windows / macOS-Linux 一键安装脚本
-- 思源内置 AI Agent：内核启动时自动通过 `siyuan.agent.registerCapability` 注册以上 8 项能力（可在 **思源设置 → AI → Agent 能力** 中管理）。
+- 思源内置 AI Agent：内核启动时自动通过 `siyuan.agent.registerCapability` 注册插件能力（可在 **思源设置 → AI → Agent 能力** 中管理）。

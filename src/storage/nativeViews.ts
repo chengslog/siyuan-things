@@ -262,9 +262,8 @@ async function ensureTaskViewsOnce(storage: SettingsStore, client: SiYuanAVClien
         ops.push({ action: 'setAttrViewViewDesc', avID: table.avId, blockID: table.blockId, id: viewId, data: definition.desc });
         ops.push({ action: 'setAttrViewSorts', avID: table.avId, blockID: table.blockId, data: definition.sorts });
         ops.push({ action: 'setAttrViewFilters', avID: table.avId, blockID: table.blockId, data: definition.filters });
-        ops.push(restore);
-        // These legacy setters resolve the carrier's current view, ignoring operation.viewID.
-        // Switching/configuring/restoring within one transaction keeps concurrent renders from redirecting writes.
+        // Keep switch + setters together. SiYuan 3.9 rejects a second change of the
+        // same carrier in this transaction. The finally block restores it separately.
         await client.transaction(ops);
         av = await waitForAV(client, table.avId, next => matches(next.views.find((entry: any) => entry.id === viewId)?.filters, definition.filters));
       }

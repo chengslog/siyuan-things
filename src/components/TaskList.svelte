@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Disclosure from "@/icons/Disclosure.svelte";
   import { mobileSort, type MobileSortDrop } from '@/utils/mobileSort';
   import { mobileSheet } from '@/utils/mobileSheet';
   function entityPosition(node: HTMLElement) { return mobile ? mobileSheet(node, () => showEntityForm = null) : {}; }
@@ -26,13 +27,18 @@
   import { showMessage, confirm as siyuanConfirm } from "siyuan";
   import { Icon, getViewIconId, ICON_COLORS } from "@/icons";
   import ProjectPanel from "./ProjectPanel.svelte";
+  import PlanReview from './PlanReview.svelte';
+  import {projectSections,sectionId,projectProgress} from '@/utils/projectGoals';
+  import StageSchedule from './StageSchedule.svelte';
+  import { dayStart, skipReason } from '@/utils/goalSchedule';
+  import ProjectGoals from "./ProjectGoals.svelte";
   import ProjectMenu from "./ProjectMenu.svelte";
   import EntityForm from "./EntityForm.svelte";
   import EntityNotes from "./EntityNotes.svelte";
   import ProjectOverview from "./ProjectOverview.svelte";
   import AreaOverview from "./AreaOverview.svelte";
   import TagOverview from "./TagOverview.svelte";
-  import { moveProjectGroup, normalizeProjectGroupOrder } from "@/utils/projectGrouping";
+  import { compareProjectRows, moveProjectGroup, normalizeProjectGroupOrder } from "@/utils/projectGrouping";
   import { findViewportCreateTarget } from "@/utils/createPosition";
   import { selectAreaTasks } from "@/utils/areaTasks";
   import {
@@ -232,6 +238,31 @@
     return { startDate: undefined };
   }
   let refreshKey = 0;
+  let localDay = dayStart();
+  let foldedStage:Record<string,boolean> = {};
+  onMount(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    function syncDay() {
+      clearTimeout(timer);
+      const now = Date.now();
+      if (localDay !== dayStart(now)) { localDay = dayStart(now); refreshKey++; }
+      timer = setTimeout(syncDay,new Date(now).setHours(24,0,0,0)-now+50);
+    }
+    syncDay();
+    document.addEventListener('visibilitychange',syncDay);
+    window.addEventListener('focus',syncDay);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange',syncDay);
+      window.removeEventListener('focus',syncDay);
+    };
+  });
+  let schedule: StageSchedule;
+  function addInGroup(group: string) {
+    if (isGroupCollapsed(group)) void toggleGroupCollapse(group);
+    openCreate({ group, index: 0 }, { view, viewId });
+    tick().then(() => createCardHostEl?.scrollIntoView({ block: 'nearest' }));
+  }
   let itemsEl: HTMLElement;
   const visibleRows = ".task-list__group-body:not(.is-folded) .task-list__item-wrapper";
   let rowObserver: IntersectionObserver | undefined;
@@ -397,7 +428,7 @@
     let sig = "";
     for (const p of store.projects.getAll()) {
       const hs = (p.headings || []).map((h) => `${h.id}:${h.title}:${h.order}`).join(",");
-      sig += `P|${p.id}|${p.name}|${p.status}|${p.areaId ?? ""}|${p.order}|${p.deadline ?? ""}|${p.notes || ""}|${(p.groupOrder || []).join(",")}|${hs};`;
+      sig += `P|${p.id}|${p.name}|${p.status}|${p.areaId ?? ""}|${p.order}|${p.deadline ?? ""}|${p.notes || ""}|${(p.groupOrder || []).join(",")}|${hs}|${JSON.stringify(p.goal)};`;
     }
     for (const a of store.areas.getAll()) {
       sig += `A|${a.id}|${a.name}|${a.order}|${a.notes || ""};`;
@@ -456,7 +487,7 @@
     let sig = "";
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
-      sig += `${t.id}|${t.status}|${t.title}|${t.startDate ?? ""}|${t.deadline ?? ""}|${t.someday ? 1 : 0}|${t.projectId ?? ""}|${t.areaId ?? ""}|${t.headingId ?? ""}|${t.order}|${t.notes.length}|${(t.tags || []).join(",")};`;
+      sig += `${t.id}|${t.status}|${t.title}|${t.startDate ?? ""}|${t.deadline ?? ""}|${t.someday ? 1 : 0}|${t.projectId ?? ""}|${t.areaId ?? ""}|${t.headingId ?? ""}|${t.goalStageId ?? ""}|${t.order}|${t.notes.length}|${(t.tags || []).join(",")};`;
     }
     return sig;
   }
@@ -720,8 +751,12 @@
     });
   }
 
-  // 分组：今天=今天/今晚；计划=日期+月份骨架；项目=标题分组；项目/区域/标签另设已完成组
+  // 分组：今天=今天/今晚；计划=日期+月份骨架；项目=标题分组；区域/标签另设已完成组
   $: groupedTasks = groupTasks(sortedTasks, view, viewId);
+  $: hideUngrouped = view === "project" && !groupedTasks.get("none")?.length &&
+    activeCreateSlot?.group !== "none" && !dragFromGroup;
+  $: visibleGroups = view === "project" ? [...groupedTasks.keys()].filter(id =>
+    id !== COMPLETED_GROUP && !(hideUngrouped && id === "none")) : [];
 
   // 视图切换（侧边栏点击走 thingsApp.$set，组件不重建，只改 view/viewId/searchQuery）：
   // ① 抑制退场动画防弹跳；② 滚动回顶部（新视图从头看）。
@@ -736,6 +771,7 @@
       // Svelte 会把它们误判为同一列表中的重排，产生“已完成任务再次插入”的动画。
       suppressTaskLayoutMotion = true;
       allowGroupBlockMotion = false;
+      completionOverrides = new Set();
       localCollapsedOverrides = {};
       retainedGroups = new Set();
       cancelAllGroupMotion();
@@ -790,36 +826,14 @@
       return new Map<string, Task[]>([["今天", day], ["今晚", evening]]);
     }
 
-    // 项目视图：按标题分组（headings）展示，组 key = headingId，无标题的任务归入 "none"。
-    // "未分组" 始终显示（与今天/今晚常驻一致）——否则没有标题时任务平铺、
-    // 加第一个标题后所有任务突然挪进"未分组"，观感像"添加了东西任务才出现"
-    if (view === "project" && viewId) {
+    if (view === 'project' && viewId) {
       const project = store.projects.get(viewId);
-      const headings = project?.headings?.length
-        ? [...project.headings].sort((a, b) => a.order - b.order)
-        : [];
-      const displayOrder = normalizeProjectGroupOrder(headings, project?.groupOrder);
+      if (!project) return new Map();
+      const headings = projectSections(project);
       const groups = new Map<string, Task[]>();
-      for (const groupId of displayOrder) groups.set(groupId, []);
-      const completed: Task[] = [];
-      for (const t of tasks) {
-        if (t.status === "done") {
-          completed.push(t);
-          continue;
-        }
-        if (t.headingId && groups.has(t.headingId)) groups.get(t.headingId)!.push(t);
-        else groups.get("none")!.push(t);
-      }
-      for (const arr of groups.values()) {
-        arr.sort((a, b) => {
-          if (a.order !== b.order) return a.order - b.order;
-          return b.created - a.created;
-        });
-      }
-      if (completed.length) {
-        completed.sort((a, b) => (b.completedDate || b.updated) - (a.completedDate || a.updated));
-        groups.set(COMPLETED_GROUP, completed);
-      }
+      for (const id of normalizeProjectGroupOrder(headings, project.groupOrder)) groups.set(id, []);
+      for (const t of tasks) groups.get(sectionId(headings,t))!.push(t);
+      for (const rows of groups.values()) rows.sort(compareProjectRows);
       return groups;
     }
 
@@ -985,9 +999,9 @@
   }
 
   function confirmRemoveHeading(projectId: string, headingId: string, title: string) {
-    const count = sortedTasks.filter((t) => t.headingId === headingId).length;
+    const count = timeline?.stages.find(h => h.headingId===headingId)?.total || 0;
     const body = `确定删除分组「${escapeHeadingHtml(title)}」吗？` +
-      (count > 0 ? `<br><br>分组内的 ${count} 个任务将移入「进行中」，不会删除任务。` : "");
+      (count > 0 ? `<br><br>分组内的 ${count} 个任务将移入「未分组」，不会删除任务。` : "");
     siyuanConfirm("删除标题分组", body, async (dialog) => {
       dialog?.destroy?.();
       try {
@@ -1008,7 +1022,7 @@
 
   function onHeadingInputOutside(e: MouseEvent) {
     const target = e.target as HTMLElement;
-    if (target.closest(".task-list__heading-input")) return; // 点输入框自身：保持编辑
+    if (target.closest(".task-list__heading-input, .group-form")) return; // 点输入框自身：保持编辑
     clearHeadingOutsideListener();
     if (editingHeadingId && projectObj) {
       commitHeadingRename(projectObj.id, editingHeadingId);
@@ -1037,11 +1051,15 @@
   async function commitAddHeading() {
     clearHeadingOutsideListener();
     const title = headingDraft.trim();
-    // 先清空状态再写库：blur 重复触发即为空操作，不会重复建分组
+    // 保存前关闭输入框，避免按键重复提交。
     addingHeading = false;
     headingDraft = "";
     if (title && view === "project" && viewId) {
-      await store.projects.addHeading(viewId, title);
+      try {
+        const heading = await store.projects.addHeading(viewId, title);
+        await tick();
+        if (heading) groupBlockRefs[heading.id]?.scrollIntoView({ block: 'nearest' });
+      } catch (e) { showMessage((e as Error).message, 5000, "error"); }
     }
   }
 
@@ -1145,8 +1163,7 @@
     try {
       if (targetView === "project" && group !== "none" && group !== COMPLETED_GROUP) {
         const currentProject = store.projects.get(targetViewId);
-        const heading = currentProject?.headings.find((item) => item.id === group);
-        if (heading) await store.projects.setHeadingCollapsed(targetViewId, group, collapsed);
+        if (currentProject) await store.projects.setHeadingCollapsed(targetViewId, group, collapsed);
         return;
       }
 
@@ -1195,7 +1212,7 @@
   function handleHeadingMouseDown(e: MouseEvent, group: string) {
     if (mobile || e.button !== 0 || group === COMPLETED_GROUP || editingHeadingId === group || !itemsEl) return;
     const target = e.target as HTMLElement;
-    if (target.closest(".task-list__heading-edit") || target.closest(".task-list__heading-del") || target.closest(".task-list__heading-input")) return;
+    if (target.closest(".task-list__heading-actions, .task-list__heading-input")) return;
     const headingEl = e.currentTarget as HTMLElement;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -1370,8 +1387,8 @@
     if (!mobile || !projectObj || !viewId || group === COMPLETED_GROUP) return;
     const groups = [...groupedTasks.keys()].filter((id) => id !== COMPLETED_GROUP);
     const index = groups.indexOf(group);
-    const target = index + delta;
-    if (index < 0 || target < 0 || target >= groups.length) return;
+    const target = groups.indexOf(visibleGroups[visibleGroups.indexOf(group) + delta]);
+    if (index < 0 || target < 0) return;
     [groups[index], groups[target]] = [groups[target], groups[index]];
     try {
       await store.projects.reorderHeadings(viewId, groups);
@@ -1414,6 +1431,9 @@
 
   // 打开创建卡片：target=null → 顶部；否则插入到指定分组/索引处
   function openCreate(target: { group: string; index: number } | null, dest?: { view: ViewType; viewId?: string }) {
+    // A second plus can fire before the first card's outside click (FAB mouseup),
+    // or while a notes-only draft still needs a title. Never replace that draft.
+    if (showCreateForm) return;
     createTarget = target;
     createDestView = dest?.view;
     createDestViewId = dest?.viewId;
@@ -1489,6 +1509,11 @@
 
   function submitCreateGroup(group: Task[], destView: string) {
     const target = activeCreateSlot;
+    const task = group[0];
+    if (view==='project' && task.projectId===viewId && task.headingId && !projectObj?.headings.some(h=>h.id===task.headingId)) {
+      const legacy = sections.find(h=>h.id===task.headingId);
+      if (legacy) { task.goalStageId = legacy.stageId; delete task.headingId; }
+    }
     const peers = target && groupedTasks.get(target.group);
     const useSlot = target && peers?.length && destView === view &&
       groupTasks([group[0]], view, viewId).get(target.group)?.length;
@@ -1521,7 +1546,21 @@
   async function handleReorder(e: CustomEvent, groupItems: Task[]) {
     if (!groupItems?.length) return;
     await commitTaskDrop(async () => {
-      const patches = planTaskOrder(groupItems, e.detail as TaskDropPosition, orderBucket(view));
+      const drop = e.detail as TaskDropPosition;
+      // Clamp a project drop to the moved row's status, keeping the other ranks intact.
+      let peers = groupItems;
+      let target = drop;
+      if (view === 'project') {
+        const moved = groupItems.find(t => t.id === drop.id);
+        const rest = groupItems.filter(t => t.id !== drop.id);
+        const slot = drop.beforeId === undefined ? drop.toIndex :
+          drop.beforeId === null ? rest.length : rest.findIndex(t => t.id === drop.beforeId);
+        if (slot < 0) throw new Error('拖动的目标位置已变化，请重新拖动');
+        const sameStatus = (t: Task) => t.status === moved?.status;
+        peers = groupItems.filter(sameStatus);
+        target = { id: drop.id, toIndex: rest.slice(0, slot).filter(sameStatus).length };
+      }
+      const patches = planTaskOrder(peers, target, orderBucket(view));
       if (patches.length) await store.tasks.updateTasksBatch(patches);
     });
   }
@@ -1709,12 +1748,21 @@
       changes = { startDate: nd.getTime() };
     } else if (view === "project") {
       // 标题分组互拖：改 headingId（"none"/"all" = 未分组）
-      changes = { headingId: toGroup === "none" || toGroup === "all" ? undefined : toGroup };
+      const section = sections.find(h=>h.id===toGroup);
+      const real = projectObj?.headings.some(h=>h.id===toGroup);
+      changes = { headingId: real ? toGroup : undefined, goalStageId: real ? undefined : section?.stageId };
     } else {
       return;
     }
 
     const targetMembers = displayOrder(groupedTasks.get(toGroup) || [], view);
+    if (view === 'project') {
+      // Visible open rows are always a prefix, even when completed rows are hidden.
+      const moved = { ...task };
+      const patches = placeCreatedTask(targetMembers, toIndex, [moved], orderBucket(view));
+      await store.tasks.updateTasksBatch([...patches, { id: taskId, changes: { ...changes, order: moved.order } }]);
+      return;
+    }
     const newSeq = [...targetMembers];
     newSeq.splice(toIndex, 0, task);
     const affected = new Set([...targetMembers.map((t) => t.id), task.id]);
@@ -2005,15 +2053,77 @@
 
   // 项目视图：项目对象、活跃任务与头部进度摘要
   $: projectObj = readProject(view, viewId, refreshKey, store);
+  // The old per-group keys do not represent a workspace preference.
+  const preferenceKey = 'things.project.hideCompleted.' +
+    ((window as any).siyuan?.config?.system?.workspaceDir || store.storage?.docId || 'local');
+  let hideCompleted = true;
+  let completionOverrides = new Set<string>();
+  try { hideCompleted = localStorage.getItem(preferenceKey) !== 'false'; } catch { /* session only */ }
+
+  function setHidden(value: boolean) {
+    hideCompleted = value;
+    completionOverrides = new Set();
+  }
+  function toggleCompleted() {
+    const value = !hideCompleted;
+    try { localStorage.setItem(preferenceKey, String(value)); } catch { /* session only */ }
+    window.dispatchEvent(new CustomEvent(preferenceKey, { detail: value }));
+  }
+  onMount(() => {
+    const sync = (event: Event) => setHidden((event as CustomEvent<boolean>).detail);
+    const storage = (event: StorageEvent) => {
+      if (event.key === preferenceKey) setHidden(event.newValue !== 'false');
+    };
+    window.addEventListener(preferenceKey, sync);
+    window.addEventListener('storage', storage);
+    return () => {
+      window.removeEventListener(preferenceKey, sync);
+      window.removeEventListener('storage', storage);
+    };
+  });
+  function setGroupHidden(group: string, hidden: boolean) {
+    const overrides = new Set(completionOverrides);
+    if (hidden === hideCompleted) overrides.delete(group);
+    else overrides.add(group);
+    completionOverrides = overrides;
+    if (hidden) return;
+    localCollapsedOverrides = { ...localCollapsedOverrides, [group]: false };
+  }
+  $: sections = projectObj ? projectSections(projectObj) : [];
+  $: timeline = projectObj ? projectProgress(projectObj,projectTasks) : undefined;
+
+  async function revealProjectTask(event: CustomEvent) {
+    const { viewId: projectId, taskId } = event.detail;
+    await tick();
+    if (view !== 'project' || viewId !== projectId || !taskId) return;
+    scrollProjectToTop();
+    selectedViewFilterKey = undefined;
+    await tick();
+    if (view !== 'project' || viewId !== projectId) return;
+    for (const [group, tasks] of groupedTasks) {
+      if (!tasks.some(task => task.id === taskId)) continue;
+      if (tasks.some(task => task.id === taskId && task.status === 'done')) setGroupHidden(group, false);
+      if (isGroupCollapsed(group)) {
+        // Reveal locally without writing a new folding preference to the project.
+        localCollapsedOverrides = { ...localCollapsedOverrides, [group]: false };
+      }
+      break;
+    }
+  }
+
+  function scrollProjectToTop() {
+    if (itemsEl) itemsEl.scrollTop = 0;
+  }
   $: projectTasks = readProjectTasks(view, viewId, refreshKey, store);
   $: projectStats = computeProjectStats(projectObj, projectTasks);
   $: showInlineProjectMeta =
-    view === "project" && !!projectObj && !mobile && aiMode !== "header" && aiMode !== "compact" && listWidth >= 560;
+    view === "project" && !!projectObj && !mobile && aiMode !== "header" && aiMode !== "compact" && listWidth >= 680;
 
   function computeProjectStats(project: Project | undefined, list: Task[]) {
     const active = list.filter((t) => !t.parentId && t.status !== "canceled");
     const total = active.length;
-    const done = active.filter((t) => t.status === "done").length;
+    const done = active.filter(t => t.status==='done').length;
+
     const percent = total === 0 ? 0 : Math.round((done / total) * 100);
     const isComplete = total > 0 && done === total;
     const dashOffset = PROJECT_RING_CIRCUMFERENCE * (1 - percent / 100);
@@ -2124,6 +2234,8 @@
   }
 </script>
 
+<svelte:window on:things-reveal-project-task={revealProjectTask} />
+
 <div class="task-list" use:observeListWidth class:is-compact={aiMode === 'compact'} class:is-mobile={mobile} class:is-tag-view={view === 'tag'}>
   <!-- 大标题 -->
   <div class="task-list__header" class:is-scrolled={isListScrolled}>
@@ -2137,20 +2249,20 @@
           class="task-list__project-ring"
           class:is-complete={projectStats.isComplete}
           role="progressbar"
-          aria-label={`项目完成进度 ${projectStats.percent}%`}
+          aria-label={`项目任务完成进度 ${projectStats.percent}%`}
           aria-valuemin="0"
           aria-valuemax="100"
           aria-valuenow={projectStats.percent}
           title={`已完成 ${projectStats.done} / 共 ${projectStats.total} 项任务（${projectStats.percent}%）`}
         >
-          <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+          <svg width="30" height="30" viewBox="1.8 1.8 20.4 20.4" aria-hidden="true">
             <circle
               class="task-list__project-ring-track"
               cx="12"
               cy="12"
               r="9.2"
               fill="none"
-              stroke-width="2.4"
+              stroke-width="1.25"
             />
             {#if projectStats.percent > 0}
               <circle
@@ -2159,23 +2271,21 @@
                 cy="12"
                 r="9.2"
                 fill="none"
-                stroke-width="2.4"
+                stroke-width="1.25"
                 stroke-linecap="round"
                 stroke-dasharray={PROJECT_RING_CIRCUMFERENCE}
                 stroke-dashoffset={projectStats.dashOffset}
                 transform="rotate(-90 12 12)"
               />
             {/if}
-            {#if projectStats.isComplete}
-              <path
-                class="task-list__project-ring-check"
-                d="M8.4 12.2l2.3 2.3 4.9-4.9"
-                fill="none"
-                stroke-width="2.2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            {/if}
+            <text
+              x="12"
+              y="12"
+              dy="0.35em"
+              text-anchor="middle"
+              fill="currentColor"
+              font-size={projectStats.percent === 100 ? 6.2 : 7.2}
+            >{projectStats.percent}%</text>
           </svg>
         </span>
       {:else if view === "tag" && viewId}
@@ -2187,17 +2297,10 @@
       {:else}
         <Icon name={viewIcon} size={22} color="var(--b3-theme-on-background)" />
       {/if}
-      <h1 class="task-list__title">{viewTitle}</h1>
+      <h1 class="task-list__title" title={viewTitle}>{viewTitle}</h1>
       {#if showInlineProjectMeta && projectObj}
         <div class="task-list__project-meta">
-          <span
-            class="task-list__project-pill"
-            class:is-complete={projectStats.isComplete}
-            title={`已完成 ${projectStats.done} / 共 ${projectStats.total} 项任务`}
-          >
-            <span>{projectStats.done}/{projectStats.total}</span>
-            <b>{projectStats.percent}%</b>
-          </span>
+
           {#if projectObj.deadline}
             <span class="task-list__project-deadline" class:is-overdue={projectStats.deadlineOverdue}>
               <Icon name="iconThingsFlag" size={12} />
@@ -2229,7 +2332,7 @@
         </div>
       {/if}
       {#if view === "project" && projectObj}
-        <ProjectMenu store={store} project={projectObj} {mobile} on:addheading={startAddHeading} />
+        <ProjectMenu {hideCompleted} on:togglecompleted={toggleCompleted} store={store} project={projectObj} {mobile} on:addheading={startAddHeading} />
       {/if}
     </div>
     {#if getViewDescription(view)}
@@ -2274,7 +2377,7 @@
             on:click={() => (filterBarExpanded = !filterBarExpanded)}
           >
             <span>{filterBarExpanded ? "收起多余项" : `+${filterHiddenCount} 展开更多`}</span>
-            <svg class="task-list__filter-more-chevron" class:is-expanded={filterBarExpanded} width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+            <Disclosure expanded={filterBarExpanded} />
           </button>
         {/if}
       </div>
@@ -2346,7 +2449,7 @@
             on:click={() => (filterBarExpanded = !filterBarExpanded)}
           >
             <span>{filterBarExpanded ? "收起多余分类" : `+${filterHiddenCount} 展开更多`}</span>
-            <svg class="task-list__filter-more-chevron" class:is-expanded={filterBarExpanded} width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+            <Disclosure expanded={filterBarExpanded} />
           </button>
         {/if}
       </div>
@@ -2368,7 +2471,7 @@
           }}
         />
         {#if searchQuery}
-          <button title="清空搜索" aria-label="清空搜索" on:click={() => searchQuery = ""}>×</button>
+          <button title="清空搜索" aria-label="清空搜索" on:click={() => searchQuery = ""}><Icon name="iconThingsX" size={16} /></button>
         {/if}
       </div>
       <div class="task-list__search-summary">
@@ -2428,6 +2531,7 @@
       isListScrolled = event.currentTarget.scrollTop > 6;
     }}
     use:mobileSort={{ enabled: mobile && view === 'project', draggable: '.task-list__group-block[data-sort-id]', handle: '.task-list__heading-toggle', onDrop: reorderMobileHeading }}>
+    {#if view==='today'}<PlanReview {store}/>{/if}
     {#each $failedCreations as failure (failure.submission.group[0].id)}
       <div class="task-list__create-failed">
         <div role="status"><strong>「{failure.submission.group[0].title}」未保存</strong><small>{failure.message}</small></div>
@@ -2455,6 +2559,7 @@
       />
     {/if}
     {#if view === "search" && !searchQuery.trim()}
+
       <div class="task-list__empty task-list__empty--search">
         <Icon name="iconThingsSearch" size={42} klass="task-list__empty-icon" />
         <p>输入关键词查找任务</p>
@@ -2462,10 +2567,9 @@
       </div>
     {:else}
     {#if view === "project" && projectObj}
+      {#key projectObj.id}<ProjectGoals project={projectObj} {store} />{/key}
       <ProjectPanel
-        store={store}
         project={projectObj}
-        tasks={projectTasks}
         showMeta={!showInlineProjectMeta}
         {mobile}
       />
@@ -2496,35 +2600,21 @@
         <p>{view === "area" ? (selectedAreaProjectId ? "此项目暂无任务" : "此区域暂无任务") : emptyState.text}</p>
       </div>
     {:else}
-      {#if view === "project" && projectObj && addingHeading}
-        <div
-          class="task-list__heading-add task-list__heading-add--top"
-          transition:cardCollapse|local={{ duration: 160, slideY: -4, disabled: mobile || suppressOutro }}
-        >
-          <input
-            class="task-list__heading-input"
-            type="text"
-            placeholder="标题分组名称"
-            bind:value={headingDraft}
-            bind:this={headingAddInputEl}
-            on:blur={commitAddHeading}
-            on:keydown={(e) => {
-              // 中文输入法组词中的回车是确认候选词，不提交
-              if (e.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter") commitAddHeading();
-              if (e.key === "Escape") { clearHeadingOutsideListener(); addingHeading = false; headingDraft = ""; }
-            }}
-          />
-        </div>
-      {/if}
       {#each [...groupedTasks.entries()] as [group, groupItems], gi (group)}
         {@const hd = view === "upcoming" || view === "log" ? groupHeader(group) : null}
-        {@const orderedItems = displayOrder(groupItems, view)}
+        {@const stage = timeline?.stages.find(h => h.headingId === group)}
+        {@const filtered = view === 'project' && hideCompleted !== completionOverrides.has(group)}
+        {@const tail = groupItems[groupItems.length - 1]}
+        {@const hasCompleted = view === 'project' && tail?.status === 'done'}
+        {@const visibilityLabel = filtered ? '显示已完成' : '隐藏已完成'}
+        {@const orderedItems = displayOrder(filtered ? groupItems.filter(t=>t.status!=='done') : groupItems, view)}
         {@const groupCollapsed = isGroupCollapsed(group, localCollapsedOverrides, projectObj, areaObj, tagObj)}
         <div
           class="task-list__group-block"
+          class:timeline={view === "project" && (group === "none" || !!stage)}
+          class:empty-none={group === "none" && hideUngrouped}
           data-sort-id={view === 'project' && group !== COMPLETED_GROUP ? group : undefined}
-          class:is-first-group={gi === 0}
+          class:is-first-group={view === "project" ? group === visibleGroups[0] : gi === 0}
           class:task-list__group-block--sectioned={view === "project" || view === "area" || view === "tag"}
           class:is-drop-target={dragOverGroup === group && dragOverGroup !== dragFromGroup}
           in:cardCollapse|local={{ duration: 190, slideY: -4, disabled: mobile || suppressOutro || !allowGroupBlockMotion || view !== "project" }}
@@ -2559,58 +2649,41 @@
               <div class="task-list__day-line"></div>
             </div>
           {:else if group === "all" && (view === "area" || view === "tag")}
-            <div
-              class="task-list__heading task-list__heading--active"
+            <button type="button"
+              class="task-list__heading task-list__heading--active" aria-expanded={!groupCollapsed}
               title="点击折叠/展开"
               on:click={() => toggleGroupCollapse(group)}
             >
-              <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              <Disclosure expanded={!groupCollapsed} />
               <span class="task-list__heading-static">进行中</span>
               {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
-            </div>
+            </button>
           {:else if group === COMPLETED_GROUP && (view === "project" || view === "area" || view === "tag")}
-            <div
-              class="task-list__heading task-list__heading--completed"
+            <button type="button"
+              class="task-list__heading task-list__heading--completed" aria-expanded={!groupCollapsed}
               title="点击折叠/展开"
               on:click={() => toggleGroupCollapse(group)}
             >
-              <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              <Disclosure expanded={!groupCollapsed} />
               <span class="task-list__heading-static">已完成</span>
               {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
-            </div>
+            </button>
           {:else if view === "project" && projectObj && group !== "all"}
-            {#if group === "none"}
+            {#if group === "none" || stage}
+              {@const currentHeading = sections.find((h) => h.id === group)}
+              {@const headingName = currentHeading?.title ?? "未分组"}
+              {@const done = stage?.done ?? groupItems.filter(t => t.status === 'done').length}
+              {@const total = stage?.total ?? groupItems.length}
+              {@const complete = total > 0 && done === total}
               <div
                 class="task-list__heading"
-                class:is-sortable={!mobile}
+                class:is-sortable={!mobile && visibleGroups.length > 1 && editingHeadingId !== group}
                 class:is-heading-dragging={headingDragId === group}
                 on:mousedown={(event) => handleHeadingMouseDown(event, group)}
               >
-                <button
-                  type="button"
-                  class="task-list__heading-toggle"
-                  title="点击折叠/展开，按住拖动调整分组顺序"
-                  on:click={() => { if (!headingJustDragged) toggleGroupCollapse(group); }}
-                >
-                  <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-                  <span class="task-list__heading-static">进行中</span>
-                  {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
-                </button>
-                {#if mobile}
-                  <div class="task-list__heading-actions task-list__heading-actions--mobile">
-                    <button type="button" class="task-list__heading-move" aria-label="上移分组" on:click={(event) => moveHeadingOnMobile(group, -1, event)}>↑</button>
-                    <button type="button" class="task-list__heading-move" aria-label="下移分组" on:click={(event) => moveHeadingOnMobile(group, 1, event)}>↓</button>
-                  </div>
-                {/if}
-              </div>
-            {:else if projectObj.headings.find((h) => h.id === group)}
-              {@const currentHeading = projectObj.headings.find((h) => h.id === group)}
-              <div
-                class="task-list__heading"
-                class:is-sortable={!mobile && editingHeadingId !== group}
-                class:is-heading-dragging={headingDragId === group}
-                on:mousedown={(event) => handleHeadingMouseDown(event, group)}
-              >
+                <span class="node" aria-hidden="true" class:complete class:current={stage?.id===timeline?.currentStageId}>
+                  {#if complete}<Icon name="iconThingsCheck" size={20} />{:else if currentHeading}{sections.findIndex(h=>h.id===group)+1}{:else}•{/if}
+                </span>
                 {#if editingHeadingId === group}
                   <input
                     class="task-list__heading-input"
@@ -2628,30 +2701,52 @@
                 {:else}
                   <button
                     type="button"
-                    class="task-list__heading-toggle"
-                    title="点击折叠/展开，按住拖动调整分组顺序"
+                    class="task-list__heading-toggle" aria-expanded={!groupCollapsed}
+                    title={mobile || visibleGroups.length < 2 ? "点击折叠/展开" : "点击折叠/展开，按住拖动调整分组顺序"}
                     on:click={() => { if (!headingJustDragged) toggleGroupCollapse(group); }}
                   >
-                    <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-                    <span class="task-list__heading-title">{currentHeading?.title}</span>
-                    {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
+                    <Disclosure expanded={!groupCollapsed} />
+                    <span class="task-list__heading-title">{headingName}</span>
+                    <span class="task-list__heading-count">{done}/{total}</span>
                   </button>
                 {/if}
                 <div class="task-list__heading-actions" class:task-list__heading-actions--mobile={mobile}>
-                  <button
-                    type="button"
-                    class="task-list__heading-edit"
-                    title="重命名分组"
-                    on:mousedown|stopPropagation
-                    on:click|stopPropagation={() => startHeadingRename(currentHeading)}
-                  ><Icon name="iconThingsPencil" size={11} /></button>
-                  <button
-                    type="button"
-                    class="task-list__heading-del"
-                    title="删除标题分组（任务移入进行中）"
-                    on:mousedown|stopPropagation
-                    on:click|stopPropagation={() => confirmRemoveHeading(projectObj.id, group, currentHeading?.title || "")}
-                  >×</button>
+                  {#if projectObj.status === "active"}
+                    <button type="button" class="task-list__heading-edit" aria-label="组内添加待办" title="组内添加待办" on:click={() => addInGroup(group)}><Icon name="iconThingsAdd" size={16} /></button>
+                  {/if}
+                  {#if hasCompleted}
+                    <button type="button" class="task-list__heading-edit eye" title={visibilityLabel}
+                      aria-label={visibilityLabel} on:mousedown|stopPropagation
+                      on:click|stopPropagation={() => setGroupHidden(group, !filtered)}>
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/>
+                        {#if !filtered}<path d="M3 3L21 21" stroke-width="2.2" stroke-linecap="round"/>{/if}
+                      </svg>
+                    </button>
+                  {/if}
+                  {#if currentHeading}
+                    <button
+                      type="button"
+                      class="task-list__heading-edit"
+                      title="重命名分组"
+                      on:mousedown|stopPropagation
+                      on:click|stopPropagation={() => startHeadingRename(currentHeading)}
+                      aria-label="重命名分组"><Icon name="iconThingsPencil" size={16} /></button>
+                    <button
+                      type="button"
+                      class="task-list__heading-del"
+                      title="删除分组（任务移入未分组）" aria-label="删除分组"
+                      on:mousedown|stopPropagation
+                      on:click|stopPropagation={() => confirmRemoveHeading(projectObj.id, group, currentHeading?.title || "")}
+                    ><Icon name="iconThingsTrash" size={16} /></button>
+                  {/if}
+                  {#if projectObj.status === "active"}
+                    <button type="button" class="today-action" title="添加到今天" on:click={() => schedule.openFor(stage?.id || group,headingName)}>添加到今天</button>
+                  {/if}
+                  {#if mobile && visibleGroups.length > 1}
+                    <button type="button" class="task-list__heading-move" aria-label="上移分组" disabled={group === visibleGroups[0]} on:click={(event) => moveHeadingOnMobile(group, -1, event)}>↑</button>
+                    <button type="button" class="task-list__heading-move" aria-label="下移分组" disabled={group === visibleGroups[visibleGroups.length - 1]} on:click={(event) => moveHeadingOnMobile(group, 1, event)}>↓</button>
+                  {/if}
                 </div>
               </div>
             {/if}
@@ -2734,6 +2829,8 @@
                   >
                     <TaskCard
                       mode="edit"
+                      lastDoneOrder={view === 'project' && tail?.status === 'done' ? tail.order : undefined}
+                      stageName={view !== "project" && task.projectId && store.projects.get(task.projectId)?.goal?.stages.find(s => s.id === task.goalStageId)?.name || undefined}
                       {mobile}
                       {task}
                       {store}
@@ -2745,7 +2842,14 @@
                       on:dragstart={(e) => {
                         if (view !== "search" && group !== COMPLETED_GROUP) handleDragStart(e.detail.event, task.id, e.detail.currentEvent);
                       }}
-                    />
+                    >
+                      <svelte:fragment slot="rowEnd">
+                        {#if projectObj?.status === "active" && task.status === "todo" && skipReason(task,localDay) !== "已在今天"}
+                          <button type="button" class="today-action" title="添加到今天" on:mousedown|stopPropagation on:mouseup|stopPropagation on:pointerdown|stopPropagation on:touchstart|stopPropagation
+                            on:keydown|stopPropagation on:click|stopPropagation={() => schedule.openFor(stage?.id || "none",task.title,task)}>添加到今天</button>
+                        {/if}
+                      </svelte:fragment>
+                    </TaskCard>
                   </TaskMount>
                 </div>
               </div>
@@ -2781,13 +2885,35 @@
           </div>
         </div>
       {/each}
-
+      {#if projectObj}
+        {#if addingHeading}
+          <div class="group-form">
+            <input class="task-list__heading-input" placeholder="分组名称" aria-label="分组名称"
+              bind:value={headingDraft} bind:this={headingAddInputEl}
+              on:keydown|stopPropagation={e => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") commitAddHeading();
+                if (e.key === "Escape") { clearHeadingOutsideListener(); addingHeading = false; headingDraft = ""; }
+              }} />
+            <button disabled={!headingDraft.trim()} on:click={commitAddHeading}>确认</button>
+            <button on:click={() => { clearHeadingOutsideListener(); addingHeading = false; headingDraft = ""; }}>取消</button>
+          </div>
+        {:else}
+          <button class="add-group" on:click={startAddHeading}><Icon name="iconThingsAdd" size={16} /> 添加分组</button>
+        {/if}
+      {/if}
       {/if}
     {/if}
   </div>
 
+  {#if projectObj && projectObj.status === "active"}
+    {#key projectObj.id}
+      <StageSchedule bind:this={schedule} {store} project={projectObj} stageId="none" tasks={projectTasks} day={localDay} contextual />
+    {/key}
+  {/if}
+
   <!-- 悬浮按钮组（状态机）：full=仅＋；button=✧＋；header/compact=隐藏（按钮移到 Header） -->
-  {#if aiMode === 'full' || aiMode === 'button'}
+  {#if (aiMode === 'full' || aiMode === 'button')}
     <div class="things-fab-group" class:is-hidden={hideFabs}>
       {#if aiEnabled && aiMode === 'button'}
         <button
@@ -2814,6 +2940,41 @@
 </div>
 
 <style lang="scss">
+  .empty-none { display:none; }
+  .task-list__group-block.timeline {
+    position:relative; margin-left:14px; padding:8px 0 0 18px;
+    &::before {content:''; position:absolute; left:0; top:0; bottom:0; width:1px; background:var(--things-border);}
+    & + & {margin-top:0}
+    box-sizing:border-box;
+    max-width:calc(100% - 14px);
+    :global(.task-card__check.is-checked svg) {width:16px;height:16px;fill:white}
+    :global(.task-card__check.is-checked) {background:color-mix(in srgb,var(--things-accent),white 18%);border-color:transparent}
+    .task-list__heading-actions button:not(:hover,:focus-visible,[aria-pressed=true]) {background:transparent}
+    &.is-first-group::before {top:28px}
+    :global(.task-card.is-done:not(.is-dragging)) {opacity:1}
+    :global(.task-card__title.is-done) {opacity:1;color:var(--b3-theme-on-surface)}
+    .task-list__heading-actions .eye {overflow:visible}
+
+    .task-list__heading {margin:0 0 4px; padding:2px 4px; min-height:32px; border-radius:7px;}
+    .task-list__heading:is(:hover,:focus-within) {background:var(--things-surface-hover)}
+    .task-list__heading-title {font-size:16px}
+    .task-list__heading-count {white-space:nowrap;font-size:13px}
+    .task-list__heading-actions {margin-left:auto;flex-shrink:0}
+    .task-list__heading-actions button:not(.today-action) {width:32px;height:32px;display:grid;place-items:center;position:relative;}
+    .task-list__heading-move:disabled {opacity:.4;cursor:default}
+    @media (hover:hover) {
+      .eye:is(:hover,:focus-visible)::before {content:attr(aria-label);position:absolute;bottom:105%;background:#333a42;color:white;border-radius:5px;padding:6px 9px;white-space:nowrap;z-index:4;font:12px sans-serif}
+    }
+    .eye:hover {background:var(--things-accent-tint);color:var(--things-accent-text)}
+    .node {position:absolute;left:-18px;transform:translateX(-50%);border-radius:50%;width:20px;height:20px;display:grid;place-items:center;color:var(--b3-theme-on-surface);border:1px solid currentColor;background:var(--b3-theme-background);font:600 13px system-ui}
+    .current {background:var(--things-accent);color:white}
+    .complete {background:#36af48;color:white}
+    @media (hover:none),(pointer:coarse) {
+      .task-list__heading-actions {visibility:visible;opacity:1;pointer-events:auto}
+      .task-list__heading-actions button:not(.today-action) {width:32px;height:38px}
+    }
+  }
+
   .task-list__create-failed {
     display: flex;
     align-items: center;
@@ -2980,8 +3141,8 @@
         margin-top: 20px;
       }
 
-      :global(.entity-notes__read),
-      :global(.entity-notes__editor) { margin: 0 -6px; padding-left: 8px; padding-right: 8px; }
+      :global(.entity-notes__read:not(.project-banner)),
+      :global(.entity-notes__editor:not(.project-banner)) { margin: 0 -6px; padding-left: 8px; padding-right: 8px; }
       :global(.entity-notes__md) { padding-right: 40px; font-size: 15px; line-height: 1.6; }
       :global(.entity-notes__textarea) { font-size: 16px; }
       :global(.entity-notes__edit) { opacity: 1; width: 34px; height: 34px; }
@@ -3046,15 +3207,17 @@
     }
 
     &__project-ring {
-      width: 24px;
-      height: 24px;
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
+      flex: none;
+      color: var(--things-accent-text);
 
       svg {
         display: block;
+      }
+
+      text {
+        font-family: Arial, sans-serif;
+        font-weight: 700;
+        letter-spacing: 0;
       }
 
       &-track {
@@ -3066,11 +3229,9 @@
         transition: stroke-dashoffset 0.35s var(--things-ease), stroke var(--things-transition-fast);
       }
 
-      &-check {
-        stroke: var(--things-success);
-      }
-
       &.is-complete {
+        color: var(--things-success);
+
         .task-list__project-ring-track {
           stroke: color-mix(in srgb, var(--things-success) 24%, var(--things-border));
         }
@@ -3213,13 +3374,6 @@
       }
     }
 
-    &__filter-more-chevron {
-      transition: transform var(--things-transition-fast);
-
-      &.is-expanded {
-        transform: rotate(180deg);
-      }
-    }
 
     &__area-tab {
       display: inline-flex;
@@ -3429,7 +3583,7 @@
       margin-top: 6px;
     }
 
-    &__items.is-project-view &__group-block.is-first-group &__heading {
+    &__items.is-project-view &__group-block.is-first-group:not(.timeline) &__heading {
       margin-top: 14px;
     }
 
@@ -3443,6 +3597,13 @@
 
     &.is-tag-view &__group-block:first-child &__heading {
       margin-top: 10px;
+    }
+
+    button.task-list__heading {
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
     }
 
     &__heading-static {
@@ -3479,15 +3640,6 @@
       }
     }
 
-    &__heading-chevron {
-      flex-shrink: 0;
-      color: var(--b3-theme-on-surface-light);
-      transition: transform 235ms cubic-bezier(0.24, 0.46, 0.24, 1);
-
-      &.is-collapsed {
-        transform: rotate(-90deg);
-      }
-    }
 
     &__heading-count {
       flex-shrink: 0;
@@ -3507,7 +3659,6 @@
       align-items: center;
       gap: 3px;
       margin-left: 4px;
-      visibility: hidden;
       opacity: 0;
       pointer-events: none;
       transition: opacity var(--things-transition-fast);
@@ -3602,14 +3753,6 @@
       &:hover {
         background: var(--things-danger-soft);
         color: var(--things-danger);
-      }
-    }
-
-    &__heading-add {
-      margin-top: 16px;
-
-      &--top {
-        margin: 8px 0 6px;
       }
     }
 
@@ -3765,7 +3908,20 @@
       padding: 14px var(--things-list-gutter) 44px;
 
       &.is-project-view {
+        scrollbar-gutter: stable;
         padding-top: 2px;
+        padding-bottom: 92px;
+
+        :global(.project-banner) {
+          position: relative;
+          isolation: isolate;
+          box-sizing: border-box;
+          width: 100%;
+          min-height: 76px;
+          margin: 0;
+          border-radius: 12px;
+          --scene-width: clamp(48%, 480px, 65%);
+        }
       }
 
       // + 按钮拖拽落点：浅色底示意可放置区域
@@ -3892,6 +4048,38 @@
     }
   }
 
+  .group-form,.add-group {margin:16px 0 32px 12px}
+  .group-form {display:flex;align-items:center;gap:6px}
+  .group-form input {min-width:0;flex:1}
+  .group-form button,.add-group,.today-action {
+    color:var(--things-accent-text);background:transparent;border:0;border-radius:6px;
+    cursor:pointer;white-space:nowrap;flex-shrink:0;font:inherit;font-size:14px;padding:8px;
+    &:hover,&:focus-visible {background:var(--things-accent-tint)}
+    &:disabled {opacity:.45}
+  }
+  .add-group {font-weight:500}
+  .task-list__heading-actions .eye svg {width:16px;height:16px;stroke-linecap:round;stroke-linejoin:round;fill:none;stroke:currentColor;stroke-width:1.7}
+  .task-list__group-block .task-list__heading .today-action,.today-action {
+    width:auto;height:auto;opacity:0;pointer-events:none;padding:5px;font-size:12px;margin-left:auto;
+  }
+  .task-list__group-block .task-list__heading:is(:hover,:focus-within) .today-action,
+  :global(.task-card:is(:hover,:focus-within)) .today-action {opacity:1;pointer-events:auto}
+  @media (hover:none),(pointer:coarse) {
+    .task-list__group-block .task-list__heading .today-action,.today-action {opacity:1;pointer-events:auto;min-height:36px}
+    .task-list__heading-actions {visibility:visible;opacity:1;pointer-events:auto}
+  }
+  .task-list.is-mobile .task-list__group-block .today-action {opacity:1;pointer-events:auto;min-height:38px}
+  .task-list__items.is-project-view {container-type:inline-size}
+  @container (max-width:480px) {
+    .task-list__heading {flex-wrap:wrap}
+    .task-list__heading-toggle {flex:1 1 100%}
+    .task-list__group-block.timeline .node {top:2px}
+    .task-list.is-mobile .task-list__group-block.timeline .node {top:14px}
+    .task-list__group-block.timeline.is-first-group::before {top:20px}
+    .task-list__heading-actions {flex-wrap:wrap;max-width:100%;justify-content:flex-end}
+    .task-list__heading .task-list__heading-actions {margin-left:auto}
+  }
+
   .things-fab-group {
     position: absolute;
     bottom: 24px;
@@ -4012,7 +4200,6 @@
     .task-list__item-wrapper.is-just-created :global(.task-card) {
       animation: none !important;
     }
-    .task-list__heading-chevron,
     .task-list__area-tabs {
       transition: none !important;
     }

@@ -280,7 +280,8 @@ export default class ThingsPlugin extends Plugin {
     }
   }
 
-  private handleKernelExternalChange = async (payload?: { entities?: string[] }) => {
+  private handleKernelExternalChange = async (payload?: { entities?: string[]; action?:string }) => {
+    if (payload?.action === 'draft') { window.dispatchEvent(new Event('things-drafts')); return; }
     if (this.unloaded || this.syncInProgress || !this.store) return;
     if (Array.isArray(payload?.entities)) {
       for (const entity of payload.entities) this.pendingExternalEntities.add(entity);
@@ -573,6 +574,9 @@ export default class ThingsPlugin extends Plugin {
     if (!detail.view) return;
     if (detail.openDock === true && !this.isMobileFrontend) this.openThingsDock();
     await this.openThingsTab(detail.view, detail.viewId, detail.searchQuery);
+    if (detail.view === 'project' && detail.taskId) {
+      window.dispatchEvent(new CustomEvent('things-reveal-project-task', { detail }));
+    }
     if (!this.isMobileFrontend && this.dockElement) this.setActive(this.dockElement, detail.view, detail.viewId);
   };
 
@@ -1935,9 +1939,9 @@ export default class ThingsPlugin extends Plugin {
           <span class="things-nav__header-label">
             <svg class="things-nav__icon"><use xlink:href="#iconThingsProject"></use></svg>项目
           </span>
-          <span class="things-nav__add" data-add="project" title="新建项目">
+          <button type="button" class="things-nav__add" data-add="project" title="新建项目" aria-label="新建项目">
             <svg><use xlink:href="#iconThingsAdd"></use></svg>
-          </span>
+          </button>
         </div>
         <div id="things-projects"></div>
       </div>
@@ -1950,9 +1954,9 @@ export default class ThingsPlugin extends Plugin {
           <span class="things-nav__header-label">
             <svg class="things-nav__icon"><use xlink:href="#iconThingsArea"></use></svg>区域
           </span>
-          <span class="things-nav__add" data-add="area" title="新建区域">
+          <button type="button" class="things-nav__add" data-add="area" title="新建区域" aria-label="新建区域">
             <svg><use xlink:href="#iconThingsAdd"></use></svg>
-          </span>
+          </button>
         </div>
         <div id="things-areas"></div>
       </div>
@@ -1965,9 +1969,9 @@ export default class ThingsPlugin extends Plugin {
           <span class="things-nav__header-label">
             <svg class="things-nav__icon"><use xlink:href="#iconThingsTagColor"></use></svg>标签
           </span>
-          <span class="things-nav__add" data-add="tag" title="新建标签">
+          <button type="button" class="things-nav__add" data-add="tag" title="新建标签" aria-label="新建标签">
             <svg><use xlink:href="#iconThingsAdd"></use></svg>
-          </span>
+          </button>
         </div>
         <div id="things-tags"></div>
       </div>
@@ -2076,8 +2080,8 @@ export default class ThingsPlugin extends Plugin {
         </span>
         <span class="things-nav__label things-nav-row__name"></span>
         <span class="things-nav-row__count"></span>
-        <span class="things-nav-row__edit" title="重命名项目"><svg><use xlink:href="#iconThingsPencil"></use></svg></span>
-        <span class="things-nav-row__del" title="删除项目">×</span>
+        <button type="button" class="things-nav-row__edit" title="重命名项目" aria-label="重命名项目"><svg><use xlink:href="#iconThingsPencil"></use></svg></button>
+        <button type="button" class="things-nav-row__del" title="删除项目" aria-label="删除项目"><svg aria-hidden="true"><use xlink:href="#iconThingsTrash"></use></svg></button>
       `;
       const label = row.querySelector<HTMLElement>('.things-nav-row__name');
       if (label) label.textContent = String(p.name || '');
@@ -2151,8 +2155,8 @@ export default class ThingsPlugin extends Plugin {
         <svg class="things-nav__icon things-nav__icon--sm"><use xlink:href="#iconThingsLayers"></use></svg>
         <span class="things-nav__label things-nav-row__name"></span>
         <span class="things-nav-row__count"></span>
-        <span class="things-nav-row__edit" title="重命名区域"><svg><use xlink:href="#iconThingsPencil"></use></svg></span>
-        <span class="things-nav-row__del" title="删除区域">×</span>
+        <button type="button" class="things-nav-row__edit" title="重命名区域" aria-label="重命名区域"><svg><use xlink:href="#iconThingsPencil"></use></svg></button>
+        <button type="button" class="things-nav-row__del" title="删除区域" aria-label="删除区域"><svg aria-hidden="true"><use xlink:href="#iconThingsTrash"></use></svg></button>
       `;
       const label = row.querySelector<HTMLElement>('.things-nav-row__name');
       if (label) label.textContent = String(a.name || '');
@@ -2243,15 +2247,17 @@ export default class ThingsPlugin extends Plugin {
         const count = document.createElement('span');
         count.className = 'things-nav-row__count';
 
-        const edit = document.createElement('span');
+        const edit = document.createElement('button');
+        edit.type = 'button';
         edit.className = 'things-nav-row__edit';
         edit.title = '重命名标签';
         edit.innerHTML = '<svg><use xlink:href="#iconThingsPencil"></use></svg>';
 
-        const remove = document.createElement('span');
+        const remove = document.createElement('button');
+        remove.type = 'button';
         remove.className = 'things-nav-row__del';
         remove.title = '删除标签';
-        remove.textContent = '×';
+        remove.innerHTML = '<svg aria-hidden="true"><use xlink:href="#iconThingsTrash"></use></svg>';
 
         row.append(dot, label, count, edit, remove);
         fragment.appendChild(row);
@@ -4049,7 +4055,7 @@ export default class ThingsPlugin extends Plugin {
       agentTitle.textContent = '外部智能体（Codex / MCP / Skill）';
       const agentDesc = document.createElement('p');
       agentDesc.className = 'things-settings__section-desc';
-      agentDesc.textContent = '允许 Codex、Claude Code 等外部智能体直接帮你查、建、改、完成 Things 任务（不含删除），写入后自动实时刷新界面。';
+      agentDesc.textContent = '允许 Codex、Claude Code 等外部智能体查询、提议新待办、修改和完成 Things 任务（新建请到今天页确认）（不含删除），写入后自动实时刷新界面。';
       const agentStatus = document.createElement('p');
       agentStatus.className = 'things-settings__section-desc';
       agentStatus.textContent = '正在检测内核接口状态…';
@@ -4197,7 +4203,7 @@ export default class ThingsPlugin extends Plugin {
           const info = await call();
           const modeLabel = info?.storage?.mode === 'database' ? '原生数据库' : '本地文件';
           const capCount = Array.isArray(info?.registeredCapabilities) ? info.registeredCapabilities.length : 0;
-          agentStatus.textContent = `状态：运行中（${modeLabel}，已开放 8 个外部工具${capCount ? `，思源内置 Agent 已注册 ${capCount} 项能力` : ''}）。`;
+          agentStatus.textContent = `状态：运行中（${modeLabel}，已开放目标与草稿接口${capCount ? `，思源内置 Agent 已注册 ${capCount} 项能力` : ''}）。`;
         } catch {
           agentStatus.textContent = '内核插件尚未就绪；如刚更新插件，请重启思源笔记使新版内核生效。';
         }

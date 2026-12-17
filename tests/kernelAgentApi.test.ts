@@ -105,6 +105,15 @@ function createV2Env() {
   return { binding, avs, files, client, repo, service, notices, fixedNow };
 }
 
+// Adapter regression fixture. No external approval or insertion endpoint exists.
+async function simulateUi(service:ThingsAgentService, input:any) {
+  const draft = await service.propose(input,true);
+  const storage = (service as any).storage;
+  const {task,children} = draft.items[0];
+  await storage.insertTasks(await storage.loadForWrite(),[task,...children]);
+  return {task:await service.getTask(task.id)};
+}
+
 function mockRequest(method: string, path: string, options?: { body?: any; query?: Record<string, string[]> }): any {
   const rawBody = options?.body === undefined ? null : (typeof options.body === 'string' ? options.body : JSON.stringify(options.body));
   return {
@@ -195,7 +204,7 @@ test('kernel service writes V2 AV records fully interoperable with AVRepository 
   assert.equal(ctx.tags.length, 2);
 
   // 2. createTask resolves project/heading/tags by name + creates checklist subtasks in one write
-  const created = await env.service.createTask({
+  const created = await simulateUi(env.service, {
     title: '提交最终品牌方案',
     notes: '包含报价与排期',
     priority: 'high',
@@ -213,7 +222,7 @@ test('kernel service writes V2 AV records fully interoperable with AVRepository 
   assert.deepEqual(created.task.tags.map(tg => tg.name), ['重要', 'BUG']);
   assert.equal(created.task.checklist?.length, 2);
   assert.equal(env.notices.length, 1);
-  assert.equal(env.notices[0].action, 'create_task');
+  assert.equal(env.notices[0].action, 'draft');
 
   // Verify REAL AVRepository.load() reads back the kernel-written task + subtasks losslessly!
   const loadedByRepo = await env.repo.load();
@@ -296,7 +305,7 @@ test('kernel service writes V2 AV records fully interoperable with AVRepository 
 test('kernel refuses writes safely when WRITE_INTENT_FILE is stuck present', async () => {
   const env = createV2Env();
   env.files.set(WRITE_INTENT_FILE, { schemaVersion: 1, binding: env.binding, base: empty(), desired: empty(), createdAt: 1 });
-  await assert.rejects(env.service.createTask({ title: 'Should block' }), /未完成的写入记录/);
+  await assert.rejects(simulateUi(env.service, { title: 'Should block' }), /未完成的写入记录/);
 });
 
 test('MCP Streamable HTTP and REST HTTP routes work end-to-end and block DELETE with 405', async t => {
@@ -331,12 +340,12 @@ test('MCP Streamable HTTP and REST HTTP routes work end-to-end and block DELETE 
   const getMcp = await handler(mockRequest('GET', '/mcp'));
   assert.equal(getMcp.statusCode, 405);
 
-  // 4. MCP tools/list returns all 8 non-destructive tools
+  // 4. MCP tools/list returns all non-destructive tools
   const listToolsRes = await handler(mockRequest('POST', '/mcp', {
     body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
   }));
   const tools = listToolsRes.body!.data!.data.result.tools;
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 13);
   assert.ok(tools.every((tool: any) => tool.annotations.destructiveHint === false));
   assert.ok(!tools.some((tool: any) => tool.name.includes('delete')));
 
@@ -350,8 +359,11 @@ test('MCP Streamable HTTP and REST HTTP routes work end-to-end and block DELETE 
   assert.equal(callCreate.statusCode, 200);
   const callResult = callCreate.body!.data!.data.result;
   assert.equal(callResult.isError, false);
-  const createdId = callResult.structuredContent.task.id;
-  assert.equal(callResult.structuredContent.task.projectName, 'VEUAM');
+  assert.equal(callResult.structuredContent.status,'pending');
+  assert.equal((await env.repo.load()).tasks.length,0);
+  const createdId = callResult.structuredContent.items[0].task.id;
+  assert.equal(callResult.structuredContent.projectName, 'VEUAM');
+  await simulateUi(env.service, { title: 'Codex 帮记的任务', project: 'VEUAM', startDate: 'today' });
 
   // 6. REST GET /status, /api/v1/tasks?view=today, PATCH /api/v1/tasks/:id, POST /complete
   const statusRes = await handler(mockRequest('GET', '/status'));
@@ -404,7 +416,7 @@ test('kernel service supports legacy JSON storage mode and fails closed if nativ
     async () => { throw new Error('legacy mode must not call AV API'); },
   );
   const service = new ThingsAgentService(storage, { now: () => 1700000000000 });
-  const created = await service.createTask({ title: 'Legacy task', project: 'LegacyProj' });
+  const created = await simulateUi(service, { title: 'Legacy task', project: 'LegacyProj' });
   assert.equal(created.task.projectId, 'p-leg');
   assert.equal(files.get('tasks.json').length, 1);
   await service.completeTask({ id: created.task.id });
@@ -434,7 +446,7 @@ test('kernel reopens archived tasks in both DB and legacy modes and generates re
   assert.ok(loadedAfterReopen.tasks.some(row => row.id === 'arch-sub' && row.parentId === 'arch-main'));
 
   // 2. V2 DB mode: completing a recurring task generates deterministic next occurrence + reset checklist
-  const rec = await env.service.createTask({
+  const rec = await simulateUi(env.service, {
     title: '每日站会',
     startDate: '2026-12-16',
     repeatRule: 'daily',
@@ -515,7 +527,7 @@ test('HTTP router enforces MCP 2025-11-25, JSON/URL/timestamp validation, and in
   assert.equal(badTs.statusCode, 400);
 
   // Simultaneous project + area on updateTask -> 400
-  const created = await env.service.createTask({ title: 'Ownership check' });
+  const created = await simulateUi(env.service, { title: 'Ownership check' });
   const bothOwners = await handler(mockRequest('PATCH', `/api/v1/tasks/${created.task.id}`, {
     body: { project: 'P1', area: 'A1' },
   }));
@@ -537,4 +549,28 @@ test('HTTP router enforces MCP 2025-11-25, JSON/URL/timestamp validation, and in
   assert.equal(shQuote("tok'en\nline"), "'tok'\\''enline'");
   const command = windowsInstallCommand('https://example.com', "tok'en\r\n\u2019x");
   assert.ok(command.includes("-Uri 'https://example.com/plugin/private/tok''en\u2019\u2019x/install.ps1'"));
+});
+
+test('V2 project body round trips through MCP and HTTP with stage identities intact', async t => {
+  const prev = (globalThis as any).Lute;
+  (globalThis as any).Lute = { New: () => memoryCodec };
+  t.after(() => { (globalThis as any).Lute = prev; });
+  const env = createV2Env();
+  const stages = [{id:'s',name:'Work',condition:'Done'}];
+  await env.repo.import({...empty(),projects:[{id:'p',name:'Project',notes:'Details',goal:{title:'Goal',stages},
+    status:'active',order:0,created:1,updated:1,headings:[]}]});
+  const handler = createThingsHttpHandler(env.service, {name:'siyuan-things',version:'1',platform:'windows'});
+  const first = await env.service.getGoal('p');
+  assert.equal(first.notes,'Goal\n\nDetails');
+  const patch = await handler(mockRequest('PATCH','/api/v1/goal',{body:{
+    projectId:'p',revision:first.revision,action:'notes',notes:'Revised'}}));
+  assert.equal(patch.statusCode,200,JSON.stringify(patch.body));
+  const second = await env.service.getGoal('p');
+  assert.equal(second.title,'Revised');
+  const result = await handler(mockRequest('POST','/mcp',{body:{jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'things_update_project_goal',arguments:{projectId:'p',revision:second.revision,action:'title',title:''}}}}));
+  assert.equal(result.statusCode,200);
+  const last = await env.service.getGoal('p');
+  assert.equal(last.notes,'',JSON.stringify(result.body));
+  assert.deepEqual(last.history,stages);
 });

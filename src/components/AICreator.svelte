@@ -41,7 +41,7 @@
         <div class="ai-window__subtitle">自然语言 → 结构化任务卡片</div>
       </div>
       <button class="ai-window__new-chat" disabled={$aiIsSending} on:click={startNewAiChat} title="开始新会话">新会话</button>
-      <button class="ai-window__close" disabled={$aiIsSending} on:click={handleClose} title={$aiIsSending ? '请等待本次整理完成' : '关闭'}>×</button>
+      <button class="ai-window__close" disabled={$aiIsSending} on:click={handleClose} title={$aiIsSending ? '请等待本次整理完成' : '关闭'}><Icon name="iconThingsX" size={16} /></button>
     </div>
 
     <!-- 内容 + 底部输入栏（由 AIChatCore 内部管理滚动与固定输入栏） -->

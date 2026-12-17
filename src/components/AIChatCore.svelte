@@ -548,7 +548,7 @@
       const end = new Date(); end.setHours(23, 59, 59, 999);
       view = task.startDate <= end.getTime() ? 'today' : 'upcoming';
     }
-    window.dispatchEvent(new CustomEvent('things-navigate', { detail: { view, viewId } }));
+    window.dispatchEvent(new CustomEvent('things-navigate', { detail: { view, viewId, taskId: task.id } }));
     dispatch('navigate', { taskId: task.id });
     const focus = () => {
       const elements = Array.from(document.querySelectorAll(`[data-task-id="${task.id}"]`)) as HTMLElement[];
@@ -656,7 +656,7 @@
           aria-label={copyButtonLabel(`${round.id}:user`, '复制问题')}
           on:click|stopPropagation={() => copyMessage(`${round.id}:user`, round.userText)}
         >
-          {#if copyFeedback?.key === `${round.id}:user`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>{/if}
+          {#if copyFeedback?.key === `${round.id}:user`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<Icon name="iconThingsCopy" size={16} />{/if}
         </button>
       </div>
 
@@ -700,7 +700,7 @@
             aria-label={copyButtonLabel(`${round.id}:assistant`, '复制回复')}
             on:click|stopPropagation={() => copyMessage(`${round.id}:assistant`, assistantCopyText(round))}
           >
-            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>{/if}
+            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<Icon name="iconThingsCopy" size={16} />{/if}
           </button>
         </div>
       {/if}
@@ -739,7 +739,7 @@
             aria-label={copyButtonLabel(`${round.id}:assistant`, '复制回复')}
             on:click|stopPropagation={() => copyMessage(`${round.id}:assistant`, assistantCopyText(round))}
           >
-            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>{/if}
+            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<Icon name="iconThingsCopy" size={16} />{/if}
           </button>
         </div>
       {/if}
@@ -799,7 +799,7 @@
             aria-label={copyButtonLabel(`${round.id}:assistant`, '复制回复')}
             on:click|stopPropagation={() => copyMessage(`${round.id}:assistant`, assistantCopyText(round))}
           >
-            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>{/if}
+            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<Icon name="iconThingsCopy" size={16} />{/if}
           </button>
         </div>
       {/if}
@@ -874,7 +874,7 @@
             aria-label={copyButtonLabel(`${round.id}:assistant`, '复制回复')}
             on:click|stopPropagation={() => copyMessage(`${round.id}:assistant`, assistantCopyText(round))}
           >
-            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>{/if}
+            {#if copyFeedback?.key === `${round.id}:assistant`}<span aria-hidden="true">{copyFeedback.status === 'copied' ? '✓' : '!'}</span>{:else}<Icon name="iconThingsCopy" size={16} />{/if}
           </button>
         </div>
       {/if}
@@ -912,7 +912,7 @@
             >
               <Icon name={contextIcon(context)} size={11} />
               <span>{context.label}</span>
-              <button type="button" title="移除设定" on:click={() => removeAiComposerContext(context)}>×</button>
+              <button type="button" title="移除设定" on:click={() => removeAiComposerContext(context)}><Icon name="iconThingsX" size={16} /></button>
             </span>
           {/each}
         </div>
@@ -983,9 +983,7 @@
             </svg>
             <span>{availableModels.length === 0 ? '无' : (selectedModelOption?.label || '选择模型')}</span>
             {#if availableModels.length > 0}
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M6 9l6 6 6-6"/>
-            </svg>
+            <Icon name="iconThingsMenuArrow" size={14} />
             {/if}
           </button>
 
@@ -1212,15 +1210,6 @@
       background-color var(--things-transition-fast),
       border-color var(--things-transition-fast);
 
-    svg {
-      width: 14px;
-      height: 14px;
-      fill: none;
-      stroke: currentColor;
-      stroke-linecap: round;
-      stroke-linejoin: round;
-      stroke-width: 1.35;
-    }
 
     &:hover,
     &:focus-visible {

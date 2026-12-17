@@ -57,6 +57,7 @@ export interface LoadedWorkspace {
   projects: Project[];
   areas: Area[];
   tags: Tag[];
+  projectMeta?: Map<string, { cells: Record<string, any>; extra: Record<string, any>; presence: string[]; itemId: string }>;
   taskMeta: Map<string, TaskMeta>;
   itemIds: Record<TableName, Map<string, string>>;
   occupiedItemIds: Record<TableName, Set<string>>;
@@ -510,6 +511,7 @@ export class KernelThingsStorage {
 
     return {
       mode: 'database',
+      projectMeta: new Map(rawRows.projects.map(row => [row.id, row])),
       schemaVersion: binding.schemaVersion,
       binding,
       tasks,
@@ -634,7 +636,7 @@ export class KernelThingsStorage {
       cells[column.field] = encodeCell(column.type, value);
     }
 
-    cells.extra = encodeCell('text', JSON.stringify({ unknown: {}, unresolved }));
+    cells.extra = encodeCell('text', JSON.stringify({ unknown: task.goalStageId ? { goalStageId: task.goalStageId } : {}, unresolved }));
     cells.presence = encodeCell('text', JSON.stringify(presence));
     return cells;
   }
@@ -768,6 +770,18 @@ export class KernelThingsStorage {
       }
 
       for (const field of fieldsToWrite) {
+        if (field === 'goalStageId') {
+          nextExtra.unknown ||= {};
+          if (task.goalStageId) {
+            nextExtra.unknown.goalStageId = task.goalStageId;
+            nextPresence.add(field);
+          } else {
+            delete nextExtra.unknown.goalStageId;
+            nextPresence.delete(field);
+          }
+          extraChanged = true;
+          continue;
+        }
         if (field === 'notes') continue;
         if (field === spec.titleField) {
           patches.push({ itemID: meta.itemId, keyID: bound.keys[field], value: encodeCell('block', task.title) });
@@ -824,6 +838,53 @@ export class KernelThingsStorage {
         values: patches.slice(offset, offset + 100),
       });
     }
+  }
+
+  async readDrafts() {
+    const rows = await this.storage.readJson('things-plan-drafts-v1.json');
+    if (rows != null && !Array.isArray(rows)) throw new KernelApiError(409, '草稿文件损坏');
+    return rows || [];
+  }
+
+  async saveDrafts(rows: unknown[]) {
+    await this.storage.writeJson('things-plan-drafts-v1.json', rows);
+  }
+
+  async patchGoal(ws: LoadedWorkspace, project: Project) {
+    if (!ws.binding) {
+      if (present(await this.storage.readJson(SOURCE_FILE))) throw new KernelApiError(409, '存储已变更');
+      const rows: Project[] = await this.storage.readJson('projects.json');
+      const old = rows.find(p => p.id === project.id);
+      if (!old || JSON.stringify(old) !== JSON.stringify(ws.projects.find(p => p.id === project.id)))
+        throw new KernelApiError(409, '项目已变化，请重读');
+      await this.storage.writeJson('projects.json', rows.map(p => p.id === project.id ? project : p));
+      return;
+    }
+    await this.assertWritable(ws.binding);
+    const row = ws.projectMeta!.get(project.id)!;
+    const bound = ws.binding.tables.projects;
+    const extra: Record<string, any> = { ...row.extra, unknown: { ...row.extra.unknown, goal: project.goal } };
+    const presence = new Set([...row.presence, 'updated']);
+    if (project.goal) presence.add('goal');
+    const changed = project.notes !== ws.projects.find(p => p.id === project.id)?.notes;
+    if (changed) {
+      if (ws.binding.schemaVersion !== 2) throw new KernelApiError(400, '请先升级到 V2 富文本备注');
+      if (extra.richNotes?.pending || row.cells.notesAssets?.mAsset?.length)
+        throw new KernelApiError(409, '备注正在保存或含附件，请在思源中编辑');
+      validateKernelNotes(project.notes);
+      delete extra.richNotes;
+      presence.add('notes');
+    }
+    const values = {
+      ...(changed ? { notes: { type: 'text', text: { content: project.notes, rich: null } } } : {}),
+      extra: encodeCell('text', JSON.stringify(extra)),
+      presence: encodeCell('text', JSON.stringify([...presence])),
+      updated: encodeCell(getTableSpecs(ws.binding.schemaVersion).projects.columns.find(c => c.field === 'updated')!.type, project.updated),
+    };
+    await this.request('/api/av/batchSetAttributeViewBlockAttrs', {
+      avID: bound.avId,
+      values: Object.entries(values).map(([field, value]) => ({ itemID: row.itemId, keyID: bound.keys[field], value })),
+    });
   }
 
   async insertProject(ws: LoadedWorkspace, project: Project): Promise<void> {

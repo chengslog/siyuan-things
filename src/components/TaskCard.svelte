@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { completionRank } from "@/utils/projectGrouping";
+  import NoteBanner from "./NoteBanner.svelte";
   import { createEventDispatcher, onDestroy, onMount, tick } from "svelte";
   import { cardCollapse } from "@/utils/motion";
   import { autoSizeTextarea as autoGrow } from '@/utils/autoSizeTextarea';
@@ -32,8 +34,10 @@
   export let mode: 'create' | 'edit' = 'edit';
   // 编辑模式传入的任务
   export let task: Task | null = null;
+  export let stageName: string | undefined = undefined;
   export let store: StoreManager;
   export let mobile: boolean = false;
+  export let lastDoneOrder: number | undefined = undefined;
   export let currentView: string = "inbox";
   // 当前视图上下文 id（项目/区域视图下新建任务时预置归属）
   export let currentViewId: string | undefined = undefined;
@@ -137,7 +141,7 @@
   let showTagPicker = false;
   let showProjectAreaPicker = false;
   let showChecklist = true;
-  let isInteracting = false;
+
   let isMovingOut = false;
   let notesExpanded = false;
   let copyFeedback: 'idle' | 'copied' | 'failed' = 'idle';
@@ -448,6 +452,7 @@
       } else if (!collapsedPreview && (!aiPreview || aiPreviewActive)) {
         setTimeout(() => { if (!destroyed) titleInput?.focus(); }, 100);
       }
+      if (submitCreateGroup && createOnBlur) return watchCreateDismissal();
       if ((mobile || collapsibleCreate) && expanded) {
         scheduleOutsideClickListener();
       }
@@ -963,9 +968,9 @@
   }
   // 显示今天/今晚标识的视图（随时、标签、项目、区域）
   $: showTodayIndicator = currentView === 'anytime' || currentView === 'tag' || currentView === 'project' || currentView === 'area';
-  // 已完成任务的行首完成日期列（日志、项目、区域、标签视图）；这些视图不再叠加今天图标或开始日期
+  // 已完成任务的行首完成日期列（日志、区域、标签视图）；这些视图不再叠加今天图标或开始日期
   $: doneDateColumn = mode === 'edit' && task?.status === 'done'
-    && (currentView === 'log' || currentView === 'project' || currentView === 'area' || currentView === 'tag');
+    && (currentView === 'log' || currentView === 'area' || currentView === 'tag');
   // 开始日期到达后任务持续属于 Today；在随时/归属视图中以黄星表示，旧日期不再突出。
   // 仅今天晚间的任务显示月亮，过期的晚间任务也回归 Today 黄星。
   $: isTonightInAnytime = showTodayIndicator && task?.startDate && isTodayTask(task.startDate) && isEveningTime(task.startDate);
@@ -1086,7 +1091,11 @@
     completionApplied = false;
     try {
       // Write the intended state, never invert an uncertain result on retry.
-      const updated = await store.tasks.updateTask(id, status === 'todo' ? { status, completedDate: undefined } : { status });
+      // Only move this row when its existing rank would put it ahead of a completed peer.
+      const rank = currentView === 'project' && task ? completionRank(task.order, lastDoneOrder) : undefined;
+      const updated = await store.tasks.updateTask(id, status === 'todo'
+        ? { status, completedDate: undefined }
+        : rank !== undefined ? { status, order: rank } : { status });
       if (!updated) {
         showMessage('任务已被移走或删除，请刷新任务列表。', 7000);
         return;
@@ -1143,6 +1152,10 @@
       }
 
       const completingId = task.id;
+      if (currentView === 'project') {
+        await applyCompletion(completingId, 'done');
+        return;
+      }
       moveTimeout = setTimeout(() => {
         moveTimeout = null;
         void applyCompletion(completingId, 'done');
@@ -1599,6 +1612,7 @@
       // 重置
       title = "";
       notes = "";
+      editingNotes = false;
       startDate = currentView === "today" ? getTodayStart() : undefined;
       deadline = undefined;
       repeatRule = undefined;
@@ -1645,23 +1659,65 @@
     }
   }
 
-  // 焦点丢失
-  function handleBlur(e: FocusEvent) {
-    if (mode !== 'create' || mobile || isInteracting || !createOnBlur) return;
-    setTimeout(() => {
-      if (destroyed) return;
-      if (showDatePicker || showDeadlinePicker || showRepeatPicker || showTagPicker || showProjectAreaPicker) return;
-      const activeElement = document.activeElement as HTMLElement | null;
-      if (activeElement?.closest?.('.task-card__dropdown')) return;
-      if (cardEl && !cardEl.contains(activeElement)) {
-        const hasContent = title.trim() || notes.trim() || checklist.some(item => item.title.trim());
-        if (hasContent) {
-          handleCreate();
-        } else {
-          dispatch("cancel");
-        }
+  // FAB opens on mouseup/touchend. Only accept clicks whose press began
+  // after mount, so the opening click cannot dismiss the new card.
+  let composing = false;
+  let internalPress = false;
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function watchCreateDismissal() {
+    let outsidePress = false;
+    const press = (event: PointerEvent) => {
+      // Svelte can reverse the 140 ms outro and reuse this same card.
+      // Ignore presses that began while its wrapper was already inert.
+      if (cardEl?.closest('[inert]')) {
+        outsidePress = false;
+        return;
       }
+      internalPress = insideCreator(event.target as Element);
+      outsidePress = !internalPress && !composing && event.isPrimary && event.button === 0;
+    };
+    const release = () => { internalPress = false; };
+    const click = (event: MouseEvent) => {
+      const outside = outsidePress || event.detail === 0;
+      outsidePress = false;
+      if (outside && !insideCreator(event.target as Element)) finishDraft();
+    };
+    document.addEventListener('pointerdown', press, true);
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    document.addEventListener('click', click, true);
+    return () => {
+      clearTimeout(blurTimer);
+      document.removeEventListener('pointerdown', press, true);
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
+      document.removeEventListener('click', click, true);
+    };
+  }
+
+  function handleBlur(e: FocusEvent) {
+    if (mode !== 'create' || !createOnBlur || composing || internalPress || cardEl?.closest('[inert]') || insideCreator(e.relatedTarget as Element)) return;
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      if (destroyed || showDatePicker || showDeadlinePicker || showRepeatPicker || showTagPicker || showProjectAreaPicker) return;
+      if (!insideCreator(document.activeElement)) finishDraft();
     }, 100);
+  }
+
+  function insideCreator(target: Element | null) {
+    return !!target && !!(cardEl?.contains(target) || target.closest?.('.task-card__dropdown') ||
+      target.closest?.('.task-card__mobile-more-shell'));
+  }
+
+  function finishDraft() {
+    clearTimeout(blurTimer);
+    if (destroyed || composing || isCreating || pendingCreateGroup) return;
+    if (title.trim() || notes.trim() || checklist.some(item => item.title.trim())) {
+      void handleCreate();
+    } else {
+      dispatch('cancel');
+    }
   }
 </script>
 
@@ -1691,6 +1747,8 @@
   on:touchcancel={mobile ? handleTouchEnd : undefined}
   on:contextmenu={(event) => { if (mobile && !expanded) event.preventDefault(); }}
   on:click={mobile ? handleCardClick : undefined}
+  on:compositionstart={() => composing = true}
+  on:compositionend={() => composing = false}
   on:focusout={mode === 'create' ? handleBlur : undefined}
 >
   <!-- 标题区域 -->
@@ -1765,7 +1823,12 @@
         <div class="task-card__title" class:is-done={task?.status === "done" || pendingDone}>
           {mode === 'create' ? title : task?.title}
         </div>
-        {#if !mobile && subtitleDisplay}
+        {#if stageName}
+          <span class="task-card__subtitle" title={stageName}>
+            <Icon name="iconThingsFlag" size={11} />
+            <span class="task-card__subtitle-name">{stageName}</span>
+          </span>
+        {:else if !mobile && currentView !== 'project' && subtitleDisplay}
           <span class="task-card__subtitle">
             <Icon name={subtitleDisplay.icon} size={11} />
             <span class="task-card__subtitle-name">{subtitleDisplay.name}</span>
@@ -1773,6 +1836,7 @@
         {/if}
       </div>
 
+      <slot />
       <!-- 右侧辅助信息（收缩态，弱化显示） -->
       {#if mobile}
         <div class="task-card__mobile-indicators" aria-label="任务属性">
@@ -1782,7 +1846,7 @@
           {#if checklistCount}<span title="包含清单"><Icon name="iconThingsChecklist" size={12} /></span>{/if}
           {#if notes.trim()}<span title="包含备注"><Icon name="iconThingsNote" size={12} /></span>{/if}
           {#if projectId || areaId}<span title="已设置归属"><Icon name="iconThingsProject" size={12} /></span>{/if}
-          {#if repeatRule}<span title="重复任务">↻</span>{/if}
+          {#if repeatRule}<span title="重复任务"><Icon name="iconThingsRepeat" size={12} /></span>{/if}
         </div>
         {#if swipeToolsOpen}
           <input class="task-card__selection-mark" type="radio" checked aria-label="当前选中的任务" tabindex="-1" on:click|stopPropagation={() => { void saveAndCollapse(); }} />
@@ -1793,7 +1857,7 @@
             <span class="task-card__aux-item task-card__aux-time" title="开始提醒（到点通知）">
               <Icon name="iconThingsBell" size={12} />
               <span>{formatTime(resolvedStartDate)}</span>
-              <button class="task-card__aux-remove" title="清除开始提醒，保留日期" on:click|stopPropagation={clearStartReminder}>×</button>
+              <button class="task-card__aux-remove" title="清除开始提醒，保留日期" on:click|stopPropagation={clearStartReminder}><Icon name="iconThingsX" size={16} /></button>
             </span>
           {/if}
           {#if resolvedDeadline}
@@ -1801,7 +1865,7 @@
               <Icon name="iconThingsFlag" size={12} />
               <span>{formatRelativeDate(resolvedDeadline)}{hasTimeOfDay(resolvedDeadline) ? ` ${formatTime(resolvedDeadline)}` : ""}</span>
               {#if hasTimeOfDay(resolvedDeadline)}
-                <button class="task-card__aux-remove" title="清除截止提醒，保留日期" on:click|stopPropagation={clearDeadlineReminder}>×</button>
+                <button class="task-card__aux-remove" title="清除截止提醒，保留日期" on:click|stopPropagation={clearDeadlineReminder}><Icon name="iconThingsX" size={16} /></button>
               {/if}
             </span>
           {/if}
@@ -1834,16 +1898,14 @@
               {#if copyFeedback !== 'idle'}
                 <span aria-hidden="true">{copyFeedback === 'copied' ? '✓' : '!'}</span>
               {:else}
-                <svg viewBox="0 0 16 16" aria-hidden="true">
-                  <rect x="5" y="5" width="8" height="8" rx="1.5"></rect>
-                  <path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path>
-                </svg>
+                <Icon name="iconThingsCopy" size={16} />
               {/if}
             </button>
           {/if}
       </div>
       {/if}
     {/if}
+    {#if !expanded}<slot name="rowEnd" />{/if}
     {#if collapsedPreview && collapsedStatusLabel}
       <span class="task-card__collapsed-status" role="status" title={collapsedStatusLabel}>
         {#if collapsedStatusIcon}<Icon name={collapsedStatusIcon} size={12} />{/if}
@@ -1866,7 +1928,9 @@
         {:else}
           <div class="task-card__saving" role="status" aria-live="polite">保存中…</div>
         {/if}
-        {#if pendingCreateGroup[0].notes}<p>{pendingCreateGroup[0].notes}</p>{/if}
+        {#if pendingCreateGroup[0].notes?.trim()}
+          <div class="task-card__notes-pending"><NoteBanner quiet />{pendingCreateGroup[0].notes}</div>
+        {/if}
         {#if pendingCreateGroup.length > 1}
           <ul>{#each pendingCreateGroup.slice(1) as item}<li>{item.title}</li>{/each}</ul>
         {/if}
@@ -1895,6 +1959,7 @@
         {#if editingNotes}
           <div class="task-card__notes-wrap task-card__notes-wrap--editing" on:mousedown|stopPropagation on:mouseup|stopPropagation>
             <textarea
+              aria-label="任务备注"
               class="task-card__notes"
               bind:this={notesArea}
               bind:value={notes}
@@ -1906,37 +1971,45 @@
               placeholder="添加备注...（支持 Markdown，可粘贴/拖入图片）"
               rows="2"
             ></textarea>
-            {#if !mobile}<button class="task-card__notes-done" on:click|stopPropagation={saveAndCloseNotes} title="完成编辑">✓</button>{/if}
+            {#if !mobile}<button class="task-card__notes-done" on:click|stopPropagation={saveAndCloseNotes} title="完成编辑"><Icon name="iconThingsCheck" size={16} /></button>{/if}
           </div>
-        {:else}
-          <div class="task-card__notes-wrap" class:task-card__notes-wrap--has-content={notes.trim()} on:mousedown|stopPropagation on:mouseup|stopPropagation on:click|stopPropagation={handleNotesDisplayClick}>
-            {#if notes.trim()}
-              <div class="task-card__notes-md" class:is-expanded={notesExpanded} bind:this={notesContentEl} use:observeNotesOverflow={renderedNotes}>{@html renderedNotes}</div>
-              <button class="task-card__notes-edit" on:click|stopPropagation={startEditNotes} title="编辑备注">
-                <Icon name="iconThingsPencil" size={12} />
+        {:else if notes.trim()}
+          <div class="task-card__notes-wrap task-card__notes-wrap--has-content" on:mousedown|stopPropagation on:mouseup|stopPropagation on:click|stopPropagation={handleNotesDisplayClick}>
+            <NoteBanner quiet />
+            <div class="task-card__notes-md" class:is-expanded={notesExpanded} bind:this={notesContentEl} use:observeNotesOverflow={renderedNotes}>{@html renderedNotes}</div>
+            <button class="task-card__notes-edit" on:click|stopPropagation={startEditNotes} title="编辑备注" aria-label="编辑备注">
+              <Icon name="iconThingsPencil" size={12} />
+            </button>
+            {#if isNotesOverflowing}
+              <button class="task-card__notes-expand" on:click|stopPropagation={() => notesExpanded = !notesExpanded} title={notesExpanded ? "收起" : "展开"}>
+                {notesExpanded ? "收起" : "展开"}
               </button>
-              {#if isNotesOverflowing}
-                <button class="task-card__notes-expand" on:click|stopPropagation={() => notesExpanded = !notesExpanded} title={notesExpanded ? "收起" : "展开"}>
-                  {notesExpanded ? "收起" : "展开"}
-                </button>
-              {/if}
-            {:else}
-              <span class="task-card__notes-placeholder">添加备注…</span>
             {/if}
           </div>
+        {:else}
+          <NoteBanner compact on:click={startEditNotes} />
         {/if}
+      {:else if !editingNotes && !notes.trim()}
+        <div on:drop={handleNotesDrop} on:dragover|preventDefault>
+          <NoteBanner compact on:click={startEditNotes} />
+        </div>
       {:else}
-        <textarea
-          class="task-card__notes"
-          bind:this={notesArea}
-          bind:value={notes}
-          use:autoGrow={notes}
-          on:paste={handleNotesPaste}
-          on:dragover|preventDefault
-          on:drop={handleNotesDrop}
-          placeholder="添加备注...（支持 Markdown，可粘贴/拖入图片）"
-          rows="2"
-        ></textarea>
+        <div class="task-card__notes-create">
+          <NoteBanner quiet />
+          <textarea
+            aria-label="任务备注"
+            class="task-card__notes"
+            bind:this={notesArea}
+            bind:value={notes}
+            use:autoGrow={notes}
+            on:blur={handleNotesBlur}
+            on:paste={handleNotesPaste}
+            on:dragover|preventDefault
+            on:drop={handleNotesDrop}
+            placeholder="添加备注...（支持 Markdown，可粘贴/拖入图片）"
+            rows="2"
+          ></textarea>
+        </div>
       {/if}
 
       <!-- 检查清单 -->
@@ -2014,7 +2087,7 @@
                   <span>{dateDisplay.text}</span>
                 {/if}
               </button>
-              <button class="task-card__tag-remove" on:click|stopPropagation={clearStartDate}>×</button>
+              <button class="task-card__tag-remove" title="清除日期" on:click|stopPropagation={clearStartDate}><Icon name="iconThingsX" size={16} /></button>
 
               {#if showDatePicker}
                 <div class="task-card__dropdown" use:smartPosition>
@@ -2034,7 +2107,7 @@
             <div class="task-card__tag-item task-card__tag-item--reminder" title="开始提醒">
               <Icon name={dateReminderDisplay.icon} size={12} />
               <span>{dateReminderDisplay.text}</span>
-              <button class="task-card__tag-remove" title="清除开始提醒，保留日期" on:click|stopPropagation={clearStartReminder}>×</button>
+              <button class="task-card__tag-remove" title="清除开始提醒，保留日期" on:click|stopPropagation={clearStartReminder}><Icon name="iconThingsX" size={16} /></button>
             </div>
           {/if}
 
@@ -2056,7 +2129,7 @@
                     title={`移除标签“${tag.name}”`}
                     aria-label={`移除标签“${tag.name}”`}
                     on:click|stopPropagation={() => removeTag(tag.id)}
-                  >×</button>
+                  ><Icon name="iconThingsX" size={16} /></button>
                 </div>
               {/each}
 
@@ -2082,7 +2155,7 @@
                 <Icon name={deadlineDisplay.icon} size={12} color="var(--things-danger)" />
                 <span>{deadlineDisplay.text}</span>
               </button>
-              <button class="task-card__tag-remove" on:click|stopPropagation={clearDeadline}>×</button>
+              <button class="task-card__tag-remove" title="清除截止日期" on:click|stopPropagation={clearDeadline}><Icon name="iconThingsX" size={16} /></button>
 
               {#if showDeadlinePicker}
                 <div class="task-card__dropdown" use:smartPosition>
@@ -2101,17 +2174,17 @@
             <div class="task-card__tag-item task-card__tag-item--reminder-deadline" title="截止提醒">
               <Icon name={deadlineReminderDisplay.icon} size={12} />
               <span>{deadlineReminderDisplay.text}</span>
-              <button class="task-card__tag-remove" title="清除截止提醒，保留日期" on:click|stopPropagation={clearDeadlineReminder}>×</button>
+              <button class="task-card__tag-remove" title="清除截止提醒，保留日期" on:click|stopPropagation={clearDeadlineReminder}><Icon name="iconThingsX" size={16} /></button>
             </div>
           {/if}
 
           {#if repeatRule}
             <div class="task-card__tag-item">
               <button class="task-card__tag-btn" title="重复设置" on:click|stopPropagation={toggleRepeatPicker}>
-                <span class="task-card__repeat-icon">↻</span>
+                <Icon name="iconThingsRepeat" size={12} />
                 <span>{repeatLabel}</span>
               </button>
-              <button class="task-card__tag-remove" title="取消重复" on:click|stopPropagation={() => selectRepeatRule(undefined)}>×</button>
+              <button class="task-card__tag-remove" title="取消重复" on:click|stopPropagation={() => selectRepeatRule(undefined)}><Icon name="iconThingsX" size={16} /></button>
               {#if showRepeatPicker}
                 <div class="task-card__dropdown task-card__repeat-menu" use:smartPosition>
                   {#each repeatOptions as option}
@@ -2134,7 +2207,7 @@
                 <Icon name={assignmentProject ? "iconThingsProject" : "iconThingsArea"} size={12} />
                 <span>{assignmentProject ? assignmentProject.name : assignmentArea ? assignmentArea.name : ""}</span>
               </button>
-              <button class="task-card__tag-remove" on:click|stopPropagation={clearAssignment}>×</button>
+              <button class="task-card__tag-remove" title="清除归属" on:click|stopPropagation={clearAssignment}><Icon name="iconThingsX" size={16} /></button>
 
               {#if showProjectAreaPicker}
                 <div class="task-card__dropdown" use:smartPosition>
@@ -2206,7 +2279,7 @@
           {#if !mobile && !repeatRule}
             <div class="task-card__action-group">
               <button class="task-card__tool-btn" title="重复" on:click|stopPropagation={toggleRepeatPicker}>
-                <span class="task-card__repeat-icon task-card__repeat-icon--tool">↻</span>
+                <Icon name="iconThingsRepeat" size={16} />
                 {#if mobile}<span class="task-card__tool-label">重复</span>{/if}
               </button>
               {#if showRepeatPicker}
@@ -2324,15 +2397,12 @@
               {#if copyFeedback !== 'idle'}
                 <span aria-hidden="true">{copyFeedback === 'copied' ? '✓' : '!'}</span>
               {:else}
-                <svg viewBox="0 0 16 16" aria-hidden="true">
-                  <rect x="5" y="5" width="8" height="8" rx="1.5"></rect>
-                  <path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path>
-                </svg>
+                <Icon name="iconThingsCopy" size={16} />
               {/if}
               {#if mobile}<span class="task-card__tool-label">复制</span>{/if}
             </button>
-            <button class="task-card__tool-btn task-card__tool-btn--delete" title="删除" on:click|stopPropagation={handleDelete}>
-              <Icon name="iconThingsX" size={14} />
+            <button class="task-card__tool-btn task-card__tool-btn--delete" title="删除" aria-label="删除" on:click|stopPropagation={handleDelete}>
+              <Icon name="iconThingsTrash" size={16} />
               {#if mobile}<span class="task-card__tool-label">删除</span>{/if}
             </button>
           {/if}
@@ -2406,7 +2476,7 @@
               {#if mobile}
                 <div class="task-card__action-group">
                   <button class="task-card__tool-btn" title="重复" on:click|stopPropagation={toggleRepeatPicker}>
-                    <span class="task-card__repeat-icon task-card__repeat-icon--tool">↻</span>
+                    <Icon name="iconThingsRepeat" size={16} />
                     <span class="task-card__tool-label">重复</span>
                   </button>
                   {#if showRepeatPicker}
@@ -2454,15 +2524,12 @@
                   {#if copyFeedback !== 'idle'}
                     <span aria-hidden="true">{copyFeedback === 'copied' ? '✓' : '!'}</span>
                   {:else}
-                    <svg viewBox="0 0 16 16" aria-hidden="true">
-                      <rect x="5" y="5" width="8" height="8" rx="1.5"></rect>
-                      <path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path>
-                    </svg>
+                    <Icon name="iconThingsCopy" size={16} />
                   {/if}
                   <span class="task-card__tool-label">复制</span>
                 </button>
-                <button class="task-card__tool-btn task-card__tool-btn--delete" title="删除" on:click|stopPropagation={handleDelete}>
-                  <Icon name="iconThingsX" size={14} />
+                <button class="task-card__tool-btn task-card__tool-btn--delete" title="删除" aria-label="删除" on:click|stopPropagation={handleDelete}>
+                  <Icon name="iconThingsTrash" size={16} />
                   <span class="task-card__tool-label">删除</span>
                 </button>
               {/if}
@@ -2477,7 +2544,7 @@
   on:click|stopPropagation={handlePreviewBackdropClick}
   on:close={() => previewImageUrl = ""}
 >
-  <button class="task-card__image-preview-close" type="button" aria-label="关闭图片预览" title="关闭" on:click={closeImagePreview}>×</button>
+  <button class="task-card__image-preview-close" type="button" aria-label="关闭图片预览" title="关闭" on:click={closeImagePreview}><Icon name="iconThingsX" size={16} /></button>
   {#if previewImageUrl}
     <img src={previewImageUrl} alt={previewImageAlt} />
   {/if}
@@ -2807,7 +2874,7 @@
       .task-card__notes { max-height: 35dvh; overflow-y: auto; }
       .task-card__details { margin-top: 10px; padding-left: 26px; gap: 16px; }
       .task-card__notes-md { overflow-wrap: anywhere; padding-right: 0; font-size: 16px; line-height: 1.55; max-height: none; }
-      .task-card__notes-edit { display: none; }
+      .task-card__notes-edit:not(:focus-visible) { opacity: 0; pointer-events: none; }
       .task-card__notes-wrap { min-height: 0; border: 0; padding: 0; }
       .task-card__mobile-properties {
         display: flex;
@@ -2984,7 +3051,6 @@
 
         .task-card__tool-btn.is-active { color: var(--b3-theme-on-surface-light); background: transparent; }
         .task-card__tool-label { font-size: 10px; line-height: 1; }
-        .task-card__copy-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; }
       }
 
       @at-root .task-card__mobile-primary {
@@ -3180,15 +3246,6 @@
     }
 
     &__copy-btn {
-      svg {
-        width: 14px;
-        height: 14px;
-        fill: none;
-        stroke: currentColor;
-        stroke-linecap: round;
-        stroke-linejoin: round;
-        stroke-width: 1.35;
-      }
 
       > span {
         line-height: 1;
@@ -3221,8 +3278,14 @@
         opacity: 0;
         transition: opacity var(--things-transition-fast), color var(--things-transition-fast), background-color var(--things-transition-fast);
 
-        .task-card:hover & {
-          opacity: 0.62;
+        .task-card:is(:hover,:focus-within) & {
+          opacity: 0.8;
+        }
+
+        @media (hover: none), (pointer: coarse) {
+          opacity: 1;
+          width: 34px;
+          height: 34px;
         }
 
         &:hover,
@@ -3521,6 +3584,9 @@
 
     // 备注 Markdown 展示态
     &__notes-md {
+      box-sizing: border-box;
+      padding-right: 68px;
+      overflow-wrap: anywhere;
       width: 100%;
       font-size: 13px;
       line-height: 1.6;
@@ -3593,6 +3659,7 @@
       transition: border-color var(--things-transition-fast), background-color var(--things-transition-fast);
 
       &--has-content {
+        isolation: isolate;
         border-color: var(--things-border-subtle);
         background: var(--things-surface-subtle);
       }
@@ -3675,15 +3742,15 @@
       }
     }
 
-    &__notes-placeholder {
-      font-size: 13px;
-      color: var(--b3-theme-on-surface-light);
-      cursor: pointer;
-
-      &:hover {
-        color: var(--b3-theme-on-surface);
-      }
+    &__notes-create, &__notes-pending {
+      position: relative;
+      isolation: isolate;
+      padding: 6px 10px;
+      border-radius: var(--things-radius-md);
+      overflow-wrap: anywhere;
     }
+    &__notes-pending { white-space: pre-wrap; }
+    &__notes-create:focus-within { box-shadow: var(--things-focus-ring); }
 
     &__subtasks {
       margin-top: 4px;
@@ -3949,15 +4016,6 @@
     .task-card__dropdown {
       animation: none !important;
     }
-  }
-
-  .task-card__repeat-icon {
-    font-size: 15px;
-    line-height: 1;
-  }
-
-  .task-card__repeat-icon--tool {
-    font-size: 19px;
   }
 
   .task-card__repeat-menu {

@@ -16,6 +16,50 @@ export interface ThingsToolDefinition {
   execute(service: ThingsAgentService, args: Record<string, any>): Promise<any>;
 }
 
+const stringField = {type:'string', minLength:1};
+const draftSchema = {
+      type: 'object',
+      properties: {
+        projectId: stringField, headingId: stringField, stageId: stringField,
+        revision: stringField, requestId: stringField, suggestedDate: {type:['string','number']},
+        title: { type: 'string', description: '任务标题（必填）' },
+        notes: { type: 'string', description: '任务备注（纯文本或 Markdown）' },
+        priority: { type: 'string', enum: ['none', 'low', 'medium', 'high'], description: '优先级（默认 none）' },
+        startDate: { type: ['string', 'number'], description: '开始日期，如 "2026-12-17"、"2026-12-17 15:00"、"today"、"tomorrow" 或毫秒时间戳' },
+        deadline: { type: ['string', 'number'], description: '截止日期，格式同 startDate' },
+        someday: { type: 'boolean', description: '是否放入「某天」（不能与 startDate 同时为真）' },
+        repeatRule: { type: 'string', enum: ['daily', 'weekdays', 'weekly', 'monthly', 'yearly'], description: '重复规则' },
+        project: { type: 'string', description: '所属项目名称或 ID' },
+        area: { type: 'string', description: '直属区域名称或 ID（仅当未指定 project 时生效）' },
+        heading: { type: 'string', description: '项目内标题分组名称或 ID（需同时指定 project）' },
+        tags: { type: 'array', items: { type: 'string' }, description: '标签名称或 ID 列表' },
+        status: { type: 'string', enum: ['todo'], description: '初始状态（默认 todo）' },
+        checklist: {
+          type: 'array',
+          description: '子任务列表，可为字符串数组或 { title, done? } 对象数组',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  done: { type: 'boolean' },
+                },
+                required: ['title'],
+              },
+            ],
+          },
+        },
+        blockId: { type: 'string', description: '可选关联的思源笔记块 ID' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    };
+const schema = (properties:Record<string,unknown>,required:string[] = []) =>
+  ({ type:'object',properties,required,additionalProperties:false });
+const review = '只生成待确认草稿。分阶段计划必须在 Things 今天页的待确认计划中按阶段多选，默认空选，明确确认仅保存当前阶段所选项。可以、按之前计划加到目标里、确认目标、关联阶段均不授权批量。禁止拆单绕过。';
+
 export const THINGS_AGENT_TOOLS: readonly ThingsToolDefinition[] = [
   {
     name: 'things_get_context',
@@ -77,48 +121,11 @@ export const THINGS_AGENT_TOOLS: readonly ThingsToolDefinition[] = [
   },
   {
     name: 'things_create_task',
-    title: '创建 Things 任务',
-    description: '在思源 Things 中新建一条任务（可选附带子任务清单 checklist）。project/area/heading/tags 均支持直接传名称或 ID；日期支持 YYYY-MM-DD、YYYY-MM-DD HH:mm、today、tomorrow 或毫秒时间戳。',
+    title: '提交 Things 单条待办草稿',
+    description: review + '单条直接录入可保留指定排期和截止日，待本人点击确认。计划用 things_propose_plan。',
     readOnly: false,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        title: { type: 'string', description: '任务标题（必填）' },
-        notes: { type: 'string', description: '任务备注（纯文本或 Markdown）' },
-        priority: { type: 'string', enum: ['none', 'low', 'medium', 'high'], description: '优先级（默认 none）' },
-        startDate: { type: ['string', 'number'], description: '开始日期，如 "2026-12-17"、"2026-12-17 15:00"、"today"、"tomorrow" 或毫秒时间戳' },
-        deadline: { type: ['string', 'number'], description: '截止日期，格式同 startDate' },
-        someday: { type: 'boolean', description: '是否放入「某天」（不能与 startDate 同时为真）' },
-        repeatRule: { type: 'string', enum: ['daily', 'weekdays', 'weekly', 'monthly', 'yearly'], description: '重复规则' },
-        project: { type: 'string', description: '所属项目名称或 ID' },
-        area: { type: 'string', description: '直属区域名称或 ID（仅当未指定 project 时生效）' },
-        heading: { type: 'string', description: '项目内标题分组名称或 ID（需同时指定 project）' },
-        tags: { type: 'array', items: { type: 'string' }, description: '标签名称或 ID 列表' },
-        createMissingTags: { type: 'boolean', description: '若 tags 中存在尚未创建的标签名，是否自动创建（默认 false）' },
-        status: { type: 'string', enum: ['todo', 'done'], description: '初始状态（默认 todo）' },
-        checklist: {
-          type: 'array',
-          description: '子任务列表，可为字符串数组或 { title, done? } 对象数组',
-          items: {
-            oneOf: [
-              { type: 'string' },
-              {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  done: { type: 'boolean' },
-                },
-                required: ['title'],
-              },
-            ],
-          },
-        },
-        blockId: { type: 'string', description: '可选关联的思源笔记块 ID' },
-      },
-      required: ['title'],
-      additionalProperties: false,
-    },
-    execute: (service, args) => service.createTask(args),
+    inputSchema: draftSchema,
+    execute: (service, args) => service.propose(args,true),
   },
   {
     name: 'things_update_task',
@@ -235,6 +242,35 @@ export const THINGS_AGENT_TOOLS: readonly ThingsToolDefinition[] = [
       additionalProperties: false,
     },
     execute: (service, args) => service.createTag(args),
+  },
+  {
+    name:'things_get_project_goal',title:'读取项目目标',readOnly:true,
+    description:'分类即阶段。返回 revision、同一正文 notes 和 title、当前阶段、done/total/percent、各阶段、未分组待办及历史记录。非空阶段全部勾选自动完成，取消即回退。',
+    inputSchema:schema({projectId:stringField},['projectId']),
+    execute:(s,a)=>s.getGoal(a.projectId),
+  },
+  {
+    name:'things_update_project_goal',title:'更新项目目标',readOnly:false,
+    description:'需最新 revision。notes 替换项目正文（目标即备注，空串清空，兼容 title），stage 提供 name 新增阶段。已有分类请在项目内编辑。进度由待办计算，无需关联或确认。',
+    inputSchema:schema({projectId:stringField,revision:stringField,action:{type:'string',enum:['title','notes','stage','link','unlink']},notes:{type:'string'},title:{type:'string'},name:stringField,condition:stringField,stageId:stringField,taskId:stringField,result:stringField},['projectId','revision','action']),
+    execute:(s,a)=>s.updateGoal(a),
+  },
+  {
+    name:'things_schedule_stage',title:'阶段待办加入今天',readOnly:false,
+    description:'只移动已关联原任务。传 taskId 仅处理单条。先 preview 展示加入和跳过，再经用户确认 apply 传 preview。override 仅明确覆盖其他排期时启用。undo 传 undoId。',
+    inputSchema:schema({projectId:stringField,stageId:stringField,taskId:stringField,action:{type:'string',enum:['preview','apply','undo']},preview:stringField,override:{type:'boolean'},undoId:stringField},['projectId','stageId','action']),
+    execute:(s,a)=>s.scheduleStage(a),
+  },
+  {
+    name:'things_propose_plan',title:'预览待确认计划',readOnly:false,
+    description:review+' 保持 requestId 重试。阶段计划提供 projectId、revision 和每项 stageId，分组用 headingId，建议日期用 suggestedDate。',
+    inputSchema:schema({requestId:stringField,projectId:stringField,revision:stringField,items:{type:'array',minItems:1,maxItems:500,items:draftSchema}},['requestId','items']),
+    execute:(s,a)=>s.propose(a),
+  },
+  {
+    name:'things_list_drafts',title:'回读待确认计划',readOnly:true,
+    description:'返回草稿版本、过期时间、待办 ID 和 savedIds。以实际任务回读为准。',
+    inputSchema:schema({id:stringField}),execute:(s,a)=>s.drafts(a.id),
   },
 ];
 

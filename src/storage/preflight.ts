@@ -69,11 +69,12 @@ export async function readLegacy(storage: LegacyReader): Promise<LegacySnapshot>
 
 type Row = Record<string, any>;
 type Entry = { row: Row; path: string };
-type Kind = 'id' | 'string' | 'number' | 'date' | 'boolean' | 'ids' | 'flags' | 'headings';
+type Kind = 'id' | 'string' | 'number' | 'date' | 'boolean' | 'ids' | 'flags' | 'headings' | 'goal' | 'stages';
 type Field = { kind: Kind; optional?: boolean; choices?: readonly string[] };
 type Shape = Record<string, Field>;
 const optional = (kind: Kind): Field => ({ kind, optional: true });
 const TASK: Shape = {
+  goalStageId: optional('id'),
   id: { kind: 'id' }, title: { kind: 'string' }, notes: { kind: 'string' },
   status: { kind: 'string', choices: ['todo', 'done', 'canceled'] },
   priority: { kind: 'string', choices: ['none', 'low', 'medium', 'high'] },
@@ -85,6 +86,7 @@ const TASK: Shape = {
   tags: { kind: 'ids' }, order: { kind: 'number' }, blockId: optional('id'),
 };
 const PROJECT: Shape = {
+  goal: optional('goal'),
   id: { kind: 'id' }, name: { kind: 'string' }, notes: { kind: 'string' }, areaId: optional('id'),
   status: { kind: 'string', choices: ['active', 'onhold', 'completed', 'canceled'] },
   deadline: optional('date'), created: { kind: 'date' }, updated: { kind: 'date' },
@@ -156,6 +158,20 @@ export function auditLegacy(snapshot: LegacySnapshot): AuditResult {
         case 'boolean': valid = typeof current === 'boolean'; break;
         case 'ids': valid = Array.isArray(current) && current.every(isId); break;
         case 'flags': valid = isRecord(current) && Object.values(current).every(flag => typeof flag === 'boolean'); break;
+        case 'goal':
+          valid = validateRecord(current, { title: { kind: 'string' }, stages: { kind: 'stages' } }, fieldPath);
+          break;
+        case 'stages': {
+          const seen = new Set<string>();
+          valid = Array.isArray(current);
+          if (Array.isArray(current)) current.forEach((stage, i) => {
+            const key = fieldPath + '[' + i + ']';
+            if (!validateRecord(stage, { id: { kind: 'id' }, name: { kind: 'id' }, condition: { kind: 'id' }, headingId: optional('id'), archived: optional('boolean'), standalone: optional('boolean'), result: optional('id') }, key)) return;
+            if (seen.has(stage.id)) issue('errors', 'DUPLICATE_ID', key, 'Duplicate stage ID');
+            seen.add(stage.id);
+          });
+          break;
+        }
         case 'headings': valid = Array.isArray(current); break;
       }
       if (!valid) {
@@ -277,6 +293,13 @@ export function auditLegacy(snapshot: LegacySnapshot): AuditResult {
     reference(entry, 'projectId', projectIndex);
     reference(entry, 'areaId', areaIndex);
     reference(entry, 'recurrenceSourceId', taskIndex);
+    if (isId(entry.row.goalStageId)) {
+      const stages = projectIndex.get(entry.row.projectId)?.row.goal?.stages;
+      const headings = projectIndex.get(entry.row.projectId)?.row.headings;
+      if (entry.row.parentId || (!(Array.isArray(stages) && stages.some(s => s?.id === entry.row.goalStageId)) &&
+          !(Array.isArray(headings) && headings.some(h => h?.id === entry.row.goalStageId))))
+        issue('warnings','MISSING_GOAL_STAGE',entry.path+'.goalStageId','Preserve unresolved project stage reference.');
+    }
     if (isId(entry.row.projectId) && isId(entry.row.areaId)) {
       issue('warnings', 'PROJECT_AND_AREA', entry.path, 'Both project and direct area are populated; preserve both and derive effective area separately.');
     }

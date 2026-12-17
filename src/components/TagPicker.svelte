@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Icon } from "@/icons";
   import { createEventDispatcher, onMount } from "svelte";
   import type { StoreManager } from "@/stores";
   import { nextTagColor } from "@/utils/colors";
@@ -88,7 +89,7 @@
   <div class="tag-picker__list">
     {#if canCreate}
       <button class="tag-picker__item tag-picker__create" on:click={createTag}>
-        <span class="tag-picker__check">＋</span>
+        <span class="tag-picker__check"><Icon name="iconThingsAdd" size={16} /></span>
         <span>创建标签「{tagSearchQuery.trim()}」</span>
       </button>
     {/if}

@@ -93,13 +93,13 @@ export async function deleteHeadingCascade(
   const members = stores.tasks.getAll().filter(task => task.projectId === projectId && task.headingId === headingId);
   const taskPatches = members.map(task => ({
     id: task.id,
-    changes: { headingId: undefined },
+    changes: { headingId: undefined, goalStageId: undefined },
   }));
   await BaseStore.runTransaction(stores.plugin, [
     ...(taskPatches.length ? [{
       store: stores.tasks,
       mutate: () => stores.tasks.applyTaskChangesLocally(taskPatches),
-      explicit: taskPatches.map(({ id }) => ({ id, fields: ['headingId'] })),
+      explicit: taskPatches.map(({ id }) => ({ id, fields: ['headingId','goalStageId'] })),
     }] : []),
     {
       store: stores.projects,

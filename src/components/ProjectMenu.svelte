@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Icon } from "@/icons";
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import { showMessage } from "siyuan";
   import type { StoreManager } from "@/stores";
@@ -12,6 +13,7 @@
   }
 
   export let store: StoreManager;
+  export let hideCompleted: boolean;
   export let project: Project;
 
   const dispatch = createEventDispatcher();
@@ -128,10 +130,14 @@
 
   {#if showMenu}
     <div class="project-menu__popup" use:positionMenu>
+      <button type="button" class="project-menu__item" role="switch" aria-checked={hideCompleted}
+        on:click={menuAction(() => { closeAll(); dispatch("togglecompleted"); })}>
+        隐藏已完成<span aria-hidden="true" class="switch-track"></span>
+      </button>
       <button class="project-menu__item" on:click={menuAction(() => openPanel("deadline"))}>
         设定截止日期{project.deadline ? "（已有）" : ""}
       </button>
-      <button class="project-menu__item" on:click={menuAction(() => openPanel("area"))}>移动到区域 ▸</button>
+      <button class="project-menu__item" on:click={menuAction(() => openPanel("area"))}>移动到区域 <Icon name="iconThingsForward" size={16} /></button>
       <button class="project-menu__item" on:click={menuAction(() => { closeAll(); dispatch("addheading"); })}>添加标题分组</button>
 
       <div class="project-menu__separator"></div>
@@ -287,6 +293,15 @@
         color: var(--things-accent-text);
         font-weight: 600;
       }
+    }
+
+    &__item .switch-track {
+      float:right; box-sizing:content-box; width:28px; padding:2px; border-radius:12px; background:var(--b3-theme-on-surface);
+      &::before {content:'';display:block;width:14px;height:14px;background:white;border-radius:50%}
+    }
+    &__item[aria-checked=true] .switch-track {
+      background:var(--things-accent,var(--b3-theme-primary));
+      &::before {transform:translateX(14px)}
     }
 
     &__separator {

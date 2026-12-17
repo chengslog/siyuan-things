@@ -40,11 +40,15 @@ The AI assistant supports follow-up conversations, so you can refine the current
 
 You can also drag Inbox, Today, Upcoming, Anytime, Someday, Logbook, or a specific project, area, or tag from the sidebar into the AI composer. You do not need to grab a precise handle: dropping in the composer adds a temporary constraint chip, while dragging within the sidebar continues to reorder items. Projects and areas replace each other, multiple tags can be combined, and the chips clear after sending.
 
-## What's new in 1.0
+## What's new in 2.0
+
+Project notes define the goal and project headings define stages. Progress rings update as tasks are completed or reopened. Preview stage tasks before scheduling them for Today.
+
+**Breaking change.** External task creation via `things_create_task` or `POST /api/v1/tasks` now creates a draft. HTTP 202 means pending approval. Keep the draft ID, ask the user to confirm selected items under Today → Pending plans, then check `savedIds` and fetch each saved task. Existing tasks require no conversion. Restart SiYuan, run the new installation command under Things Settings → External Agents to update both Skill copies, restart Codex and reconnect MCP.
 
 Select a project, area, or tag to filter Inbox, Today, Upcoming, Anytime, Someday, or Logbook. Select it again to clear the filter. On desktop, drag the divider to resize the AI panel or double-click to restore the automatic layout.
 
-Open Things Settings → External Agents to install the Codex Skill and configure MCP. The tools can find, create, edit, complete, and reopen tasks, as well as create projects and tags. They do not support deletion. The installation command and MCP configuration may contain your SiYuan API token. Use them only on trusted devices and keep them private. See the [integration guide in Chinese](./docs/agent-integration.zh-CN.md).
+Open Things Settings → External Agents to install the Codex Skill and configure MCP. The tools can find, propose, edit, complete, and reopen tasks, as well as create projects and tags. They do not support deletion. The installation command and MCP configuration may contain your SiYuan API token. Use them only on trusted devices and keep them private. See the [integration guide in Chinese](./docs/agent-integration.zh-CN.md).
 
 ## Requirements
 

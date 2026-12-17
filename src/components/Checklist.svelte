@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Icon } from "@/icons";
   import { createEventDispatcher, onDestroy, tick } from "svelte";
   import { autoSizeTextarea as autoGrow } from '@/utils/autoSizeTextarea';
   import { mobileSort, type MobileSortDrop } from '@/utils/mobileSort';
@@ -409,9 +410,9 @@
         <button
           class="checklist__delete"
           on:click={() => removeItem(item.id)}
-          title="删除"
+          title="删除" aria-label="删除清单项"
         >
-          ×
+          <Icon name="iconThingsTrash" size={16} />
         </button>
         {#if showDragHandle}
           <div

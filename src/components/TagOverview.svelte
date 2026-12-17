@@ -67,7 +67,7 @@
       <span class="tags-ov__count" class:is-active={stat.todo > 0}>
         {stat.todo > 0 ? `${stat.todo} 待办` : `${stat.total} 任务`}
       </span>
-      <span class="tags-ov__chevron" aria-hidden="true">›</span>
+      <span class="tags-ov__chevron" aria-hidden="true"><Icon name="iconThingsForward" size={16} /></span>
     </button>
   {:else}
     <div class="tags-ov__empty">还没有标签——在任务的标签选择器里即席创建</div>
