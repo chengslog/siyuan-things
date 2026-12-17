@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, onMount } from "svelte";
   import type { StoreManager } from "@/stores";
   import { nextTagColor } from "@/utils/colors";
 
@@ -9,9 +9,16 @@
   const dispatch = createEventDispatcher();
 
   let tagSearchQuery = "";
+  let storeVersion = 0;
+  let creating = false;
+
+  onMount(() => store.tags.on(() => storeVersion++));
 
   // 标签列表：DFS 树序（父在前、子缩进），同级按 order
-  $: allTags = store.tags.getAll();
+  $: allTags = readAllTags(store, storeVersion);
+  function readAllTags(manager: StoreManager, _v: number) {
+    return manager.tags.getAll();
+  }
   $: orderedTags = buildTagOrder(allTags);
   $: q = tagSearchQuery.trim().toLowerCase();
   $: filteredTags = q
@@ -51,13 +58,19 @@
 
   // 即席创建标签并自动选中（颜色按调色板循环）
   async function createTag() {
+    if (creating) return;
     const name = tagSearchQuery.trim();
     if (!name) return;
-    const tag = await store.tags.createTag({ name, color: nextTagColor(store.tags.count) });
-    tagSearchQuery = "";
-    if (!selectedTags.includes(tag.id)) {
-      selectedTags = [...selectedTags, tag.id];
-      dispatch("change", { tags: selectedTags });
+    creating = true;
+    try {
+      const tag = await store.tags.createTag({ name, color: nextTagColor(store.tags.count) });
+      tagSearchQuery = "";
+      if (!selectedTags.includes(tag.id)) {
+        selectedTags = [...selectedTags, tag.id];
+        dispatch("change", { tags: selectedTags });
+      }
+    } finally {
+      creating = false;
     }
   }
 </script>
@@ -69,7 +82,7 @@
       class="tag-picker__search-input"
       placeholder="搜索或创建标签…"
       bind:value={tagSearchQuery}
-      on:keydown={(e) => { if (e.key === "Enter" && canCreate) createTag(); }}
+      on:keydown={(e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && canCreate) createTag(); }}
     />
   </div>
   <div class="tag-picker__list">
@@ -104,24 +117,35 @@
 
 <style lang="scss">
   .tag-picker {
-    width: 200px;
-    max-height: 250px;
+    width: 224px;
+    max-height: 268px;
     display: flex;
     flex-direction: column;
 
     &__search {
-      padding: 4px;
-      border-bottom: 1px solid var(--b3-border-color);
+      padding: 2px 2px 8px;
+      border-bottom: 1px solid var(--things-border-subtle);
+      margin-bottom: 6px;
     }
 
     &__search-input {
       width: 100%;
-      border: none;
-      background: transparent;
-      font-size: 12px;
-      padding: 6px 8px;
+      box-sizing: border-box;
+      border: 1px solid var(--things-border-subtle);
+      border-radius: var(--things-radius-sm);
+      background: var(--things-surface-subtle);
+      font: inherit;
+      font-size: 12.5px;
+      padding: 6px 9px;
       outline: none;
-      color: var(--b3-theme-on-surface);
+      color: var(--b3-theme-on-background);
+      transition: border-color var(--things-transition-fast), box-shadow var(--things-transition-fast);
+
+      &:focus {
+        border-color: var(--things-accent);
+        background: var(--b3-theme-background);
+        box-shadow: var(--things-focus-ring);
+      }
 
       &::placeholder {
         color: var(--b3-theme-on-surface-light);
@@ -131,7 +155,10 @@
     &__list {
       flex: 1;
       overflow-y: auto;
-      max-height: 200px;
+      max-height: 210px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
     }
 
     &__item {
@@ -139,20 +166,26 @@
       align-items: center;
       gap: 8px;
       width: 100%;
-      padding: 6px 8px;
+      box-sizing: border-box;
+      padding: 7px 8px;
       border: none;
       background: transparent;
       cursor: pointer;
-      font-size: 12px;
+      font: inherit;
+      font-size: 12.5px;
       color: var(--b3-theme-on-surface);
-      border-radius: 4px;
+      border-radius: var(--things-radius-sm);
+      text-align: left;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &.is-selected {
-        color: var(--b3-theme-primary);
+        background: var(--things-accent-soft);
+        color: var(--things-accent-text);
+        font-weight: 600;
       }
     }
 

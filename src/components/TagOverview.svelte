@@ -5,6 +5,7 @@
   import type { StoreManager } from "@/stores";
   import type { Tag } from "@/types";
   import { Icon } from "@/icons";
+  import { cardCollapse, thingsFlip } from "@/utils/motion";
 
   export let store: StoreManager;
   // 外部刷新计数（tags/tasks 变更时自增）
@@ -37,8 +38,9 @@
     return out;
   }
 
-  function countOf(tagId: string): number {
-    return store.tasks.getAll().filter((t) => t.tags.includes(tagId)).length;
+  function countOf(tagId: string): { todo: number; total: number } {
+    const matched = store.tasks.getAll().filter((t) => !t.parentId && t.status !== "canceled" && t.tags.includes(tagId));
+    return { todo: matched.filter((t) => t.status === "todo").length, total: matched.length };
   }
 
   function open(tag: Tag) {
@@ -48,14 +50,24 @@
 
 <div class="tags-ov">
   {#each rows as { tag, depth } (tag.id)}
-    <button class="tags-ov__row" style="padding-left: {12 + depth * 20}px" on:click={() => open(tag)}>
+    {@const stat = countOf(tag.id)}
+    <button
+      class="tags-ov__row"
+      style="padding-left: {12 + depth * 20}px"
+      animate:thingsFlip={{ duration: 200 }}
+      transition:cardCollapse|local={{ duration: 170 }}
+      on:click={() => open(tag)}
+    >
       {#if tag.color}
         <span class="tags-ov__dot" style="background: {tag.color}"></span>
       {:else}
         <Icon name="iconThingsTag" size={14} />
       {/if}
       <span class="tags-ov__name">{tag.name}</span>
-      <span class="tags-ov__count">{countOf(tag.id)} 任务</span>
+      <span class="tags-ov__count" class:is-active={stat.todo > 0}>
+        {stat.todo > 0 ? `${stat.todo} 待办` : `${stat.total} 任务`}
+      </span>
+      <span class="tags-ov__chevron" aria-hidden="true">›</span>
     </button>
   {:else}
     <div class="tags-ov__empty">还没有标签——在任务的标签选择器里即席创建</div>
@@ -64,45 +76,77 @@
 
 <style lang="scss">
   .tags-ov {
-    padding-top: 8px;
+    padding-top: 6px;
 
     &__row {
       display: flex;
       align-items: center;
       gap: 10px;
       width: 100%;
-      padding: 9px 12px;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      margin: 1px 0;
       border: none;
-      border-radius: 8px;
+      border-radius: var(--things-radius-md);
       background: transparent;
       cursor: pointer;
       text-align: left;
+      transition: background-color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
+
+        .tags-ov__chevron {
+          opacity: 0.9;
+          transform: translateX(2px);
+        }
       }
     }
 
     &__dot {
-      width: 10px;
-      height: 10px;
+      width: 9px;
+      height: 9px;
       border-radius: 50%;
       flex-shrink: 0;
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--b3-theme-on-background) 6%, transparent);
     }
 
     &__name {
       flex: 1;
       font-size: 14px;
-      color: var(--b3-theme-on-surface);
+      font-weight: 500;
+      color: var(--b3-theme-on-background);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
     &__count {
-      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      line-height: 17px;
       color: var(--b3-theme-on-surface-light);
       white-space: nowrap;
+
+      &.is-active {
+        border-color: var(--things-accent-border);
+        background: var(--things-accent-tint);
+        color: var(--things-accent-text);
+        font-weight: 500;
+      }
+    }
+
+    &__chevron {
+      font-size: 15px;
+      line-height: 1;
+      color: var(--b3-theme-on-surface-light);
+      opacity: 0.42;
+      flex-shrink: 0;
+      transition: opacity var(--things-transition-fast), transform var(--things-transition-fast);
     }
 
     &__empty {

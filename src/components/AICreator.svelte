@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { fly } from "svelte/transition";
+  import { fade } from "svelte/transition";
+  import { popScale, prefersReducedMotion } from "@/utils/motion";
   import type { ViewType } from "@/types";
   import type { StoreManager } from "@/stores";
   import type { AIConfig } from "@/services/aiParser";
@@ -27,9 +28,9 @@
 </script>
 
 <!-- 遮罩层：半透明白灰 + 模糊，点击关闭 -->
-<div class="ai-window-overlay" on:click|self={handleClose} transition:fly={{ duration: 220, y: 0 }}>
+<div class="ai-window-overlay" on:click|self={handleClose} transition:fade={{ duration: prefersReducedMotion() ? 0 : 180 }}>
   <!-- AI 浮窗 -->
-  <div class="ai-window" role="dialog" aria-label="AI 任务整理">
+  <div class="ai-window" role="dialog" aria-label="AI 任务整理" transition:popScale={{ duration: 210, y: 12, start: 0.965 }}>
     <!-- 头部（固定） -->
     <div class="ai-window__header">
       <div class="ai-window__header-icon">
@@ -62,39 +63,42 @@
     position: absolute;
     inset: 0;
     z-index: 100;
-    background: color-mix(in srgb, var(--b3-theme-surface) 72%, transparent);
-    backdrop-filter: blur(2px);
+    background: color-mix(in srgb, var(--b3-theme-surface) 76%, transparent);
+    backdrop-filter: blur(4px);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 10px 30px;
+    padding: 14px clamp(14px, 3vw, 30px);
   }
 
   .ai-window {
     display: flex;
     flex-direction: column;
     width: 100%;
+    max-width: 760px;
     height: min(920px, 100%);
-    background: color-mix(in srgb, var(--b3-theme-background) 96%, #eef2fb 4%);
-    border-radius: 20px;
-    box-shadow: 0 24px 65px rgba(30, 43, 62, 0.2);
+    background: var(--things-surface-elevated);
+    border: 1px solid var(--things-border);
+    border-radius: var(--things-radius-xl);
+    box-shadow: var(--things-shadow-popover);
     overflow: hidden;
-    animation: ai-window-in 240ms cubic-bezier(0.2, 0.75, 0.25, 1);
     z-index: 105;
 
     &__header {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 14px 18px;
+      gap: 11px;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--things-border-subtle);
       flex-shrink: 0;
     }
 
     &__header-icon {
-      width: 34px;
-      height: 34px;
-      border-radius: 9px;
-      background: linear-gradient(135deg, #4a8af4, #6c5ce7);
+      width: 32px;
+      height: 32px;
+      border-radius: var(--things-radius-sm);
+      background: linear-gradient(135deg, var(--things-accent), #6c5ce7);
+      box-shadow: 0 4px 12px color-mix(in srgb, var(--things-accent) 28%, transparent);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -107,22 +111,24 @@
     }
 
     &__title {
-      font-size: 14px;
-      font-weight: 600;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
       color: var(--b3-theme-on-background);
       line-height: 1.3;
     }
 
     &__subtitle {
-      font-size: 10px;
+      margin-top: 2px;
+      font-size: 12px;
       color: var(--b3-theme-on-surface-light);
     }
 
     &__close {
-      width: 26px;
-      height: 26px;
+      width: 30px;
+      height: 30px;
       border: none;
-      border-radius: 7px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       color: var(--b3-theme-on-surface-light);
       font-size: 18px;
@@ -130,26 +136,33 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.15s;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
       flex-shrink: 0;
 
       &:hover {
-        background: var(--b3-theme-surface-light);
-        color: var(--b3-theme-on-surface);
+        background: var(--things-surface-hover);
+        color: var(--b3-theme-on-background);
       }
     }
 
     &__new-chat {
-      padding: 5px 9px;
-      border: 1px solid var(--b3-border-color);
-      border-radius: 7px;
+      padding: 6px 11px;
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-sm);
       background: var(--b3-theme-background);
       color: var(--b3-theme-on-surface);
-      font-size: 11px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
       flex-shrink: 0;
+      transition: background-color var(--things-transition-fast), border-color var(--things-transition-fast), color var(--things-transition-fast);
 
-      &:hover { background: var(--b3-theme-surface-lighter); }
+      &:hover {
+        border-color: var(--things-accent-border);
+        background: var(--things-accent-soft);
+        color: var(--things-accent-text);
+      }
       &:disabled { opacity: 0.5; cursor: default; }
     }
 
@@ -158,17 +171,6 @@
       min-height: 0;
       display: flex;
       flex-direction: column;
-    }
-  }
-
-  @keyframes ai-window-in {
-    from {
-      opacity: 0;
-      transform: translateY(-48%) scale(0.97);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0) scale(1);
     }
   }
 </style>

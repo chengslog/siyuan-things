@@ -1,17 +1,45 @@
 import type { Plugin } from 'siyuan';
 import type { Tag } from '@/types';
-import { BaseStore } from './base';
-import { genUUID } from '@/utils/id';
+import { BaseStore } from './base.ts';
+import { genUUID } from '../utils/id.ts';
 
 export class TagStore extends BaseStore<Tag> {
-  constructor(plugin: Plugin, private beforeDelete?: (tagId: string) => Promise<unknown>) {
+  private beforeDelete?: (tagId: string) => Promise<unknown>;
+  private atomicDelete?: (tagId: string) => Promise<void>;
+
+  constructor(
+    plugin: Plugin,
+    beforeDelete?: (tagId: string) => Promise<unknown>,
+    atomicDelete?: (tagId: string) => Promise<void>,
+  ) {
     super(plugin, 'tags.json');
+    this.beforeDelete = beforeDelete;
+    this.atomicDelete = atomicDelete;
   }
 
-  /** 标签删除是引用完整性操作：先清任务引用，再删除标签本身。 */
+  /** 仅在内存中提升子标签并移除当前标签（供多 Store 原子事务复用）。 */
+  deleteTagAndPromoteChildrenLocally(id: string): void {
+    for (const child of this.getChildTags(id)) {
+      const live = this.items.get(child.id);
+      if (live) live.parentId = undefined;
+    }
+    this.items.delete(id);
+  }
+
+  /** 标签删除是引用完整性操作：优先走多 Store 原子单事务，独立使用时同帧乐观清理任务引用、提升子标签并移除标签。 */
   override async delete(id: string): Promise<void> {
-    await this.beforeDelete?.(id);
-    await super.delete(id);
+    if (this.atomicDelete) {
+      await this.atomicDelete(id);
+      return;
+    }
+    const cleanup = this.beforeDelete?.(id) ?? Promise.resolve();
+    const children = this.getChildTags(id);
+    const remove = children.length
+      ? this.batch(() => {
+          this.deleteTagAndPromoteChildrenLocally(id);
+        }, children.map(child => ({ id: child.id, fields: ['parentId'] })))
+      : super.delete(id);
+    await Promise.all([cleanup, remove]);
   }
 
   /**

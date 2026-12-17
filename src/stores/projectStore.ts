@@ -1,8 +1,8 @@
 import type { Plugin } from 'siyuan';
 import type { Project, ProjectHeading } from '@/types';
-import { BaseStore } from './base';
-import { genUUID } from '@/utils/id';
-import { normalizeProjectGroupOrder } from '@/utils/projectGrouping';
+import { BaseStore } from './base.ts';
+import { genUUID } from '../utils/id.ts';
+import { normalizeProjectGroupOrder } from '../utils/projectGrouping.ts';
 
 export class ProjectStore extends BaseStore<Project> {
   constructor(plugin: Plugin) {
@@ -96,16 +96,32 @@ export class ProjectStore extends BaseStore<Project> {
     }
   }
 
+  /** 仅在内存中删除项目的标题分组（供 deleteHeading 与多 Store 原子事务复用）。 */
+  deleteHeadingLocally(projectId: string, headingId: string): boolean {
+    const project = this.items.get(projectId);
+    if (!project) return false;
+    project.headings = project.headings.filter(h => h.id !== headingId);
+    project.groupOrder = this.getGroupOrder(project).filter(id => id !== headingId);
+    project.updated = Date.now();
+    return true;
+  }
+
+  /** 仅在内存中解除指定区域下所有项目的区域绑定（供多 Store 原子事务复用）。 */
+  detachAreaLocally(areaId: string): void {
+    const now = Date.now();
+    for (const project of this.items.values()) {
+      if (project.areaId !== areaId) continue;
+      project.areaId = undefined;
+      project.updated = now;
+    }
+  }
+
   /**
    * 删除标题分组
    */
   async deleteHeading(projectId: string, headingId: string): Promise<void> {
-    const project = this.items.get(projectId);
-    if (!project) return;
-
-    project.headings = project.headings.filter(h => h.id !== headingId);
-    project.groupOrder = this.getGroupOrder(project).filter(id => id !== headingId);
-    project.updated = Date.now();
+    if (!this.deleteHeadingLocally(projectId, headingId)) return;
+    const project = this.items.get(projectId)!;
     await this.update(project);
   }
 

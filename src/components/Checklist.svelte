@@ -2,6 +2,8 @@
   import { createEventDispatcher, onDestroy, tick } from "svelte";
   import { autoSizeTextarea as autoGrow } from '@/utils/autoSizeTextarea';
   import { mobileSort, type MobileSortDrop } from '@/utils/mobileSort';
+  import { dragInsertionIndex } from '@/utils/taskOrder';
+  import { cardCollapse } from '@/utils/motion';
   function mobileDrop(drop: MobileSortDrop) {
     const next = [...items];
     const [item] = next.splice(drop.fromIndex, 1);
@@ -169,29 +171,44 @@
     const index = items.findIndex(item => item.id === id);
 
     // 记录所有元素的初始位置
-    initialPositions = items.map(item => {
+    initialPositions = [];
+    for (const item of items) {
       const itemEl = itemElements.get(item.id);
-      const itemRect = itemEl!.getBoundingClientRect();
-      return {
+      if (!itemEl) continue;
+      const itemRect = itemEl.getBoundingClientRect();
+      initialPositions.push({
         id: item.id,
         centerY: itemRect.top + itemRect.height / 2
-      };
-    });
+      });
+    }
+
+    const nextEl = index >= 0 && index < items.length - 1 ? itemElements.get(items[index + 1].id) : null;
+    const prevEl = index > 0 ? itemElements.get(items[index - 1].id) : null;
+    const pitch = nextEl
+      ? nextEl.getBoundingClientRect().top - rect.top
+      : prevEl
+        ? rect.bottom - prevEl.getBoundingClientRect().bottom
+        : rect.height;
 
     // 初始化状态
     draggedId = id;
     draggedIndex = index;
     insertIndex = index;
-    itemHeight = rect.height;
+    itemHeight = pitch > 0 ? pitch : rect.height;
     startY = clientY;
     currentY = clientY;
     draggedStartTop = rect.top;
     draggedEl = el;
 
-    // 创建幽灵元素
+    // 创建幽灵元素（GPU transform 跟随；cloneNode 不会复制 textarea 的当前输入值，需要显式同步）
     ghostEl = el.cloneNode(true) as HTMLElement;
+    const srcTextarea = el.querySelector('textarea');
+    const dstTextarea = ghostEl.querySelector('textarea');
+    if (srcTextarea && dstTextarea) dstTextarea.value = srcTextarea.value;
     applyGhostStyles(ghostEl, rect);
+    ghostEl.style.transform = 'translate3d(0, 0, 0) scale(1.01)';
     document.body.appendChild(ghostEl);
+    document.body.classList.add('things-is-dragging');
 
     // 隐藏原元素
     el.style.visibility = 'hidden';
@@ -201,9 +218,24 @@
     document.addEventListener('mouseup', onEnd);
     document.addEventListener('touchmove', onMove, { passive: false });
     document.addEventListener('touchend', onEnd);
-    document.addEventListener('touchcancel', onEnd);
+    document.addEventListener('touchcancel', onCancel);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onCancel);
 
     dispatch('dragstart', { id, index });
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onCancel();
+    }
+  }
+
+  function onCancel() {
+    const id = draggedId;
+    cleanup();
+    if (id) dispatch('dragend', { id });
   }
 
   function onMove(e: MouseEvent | TouchEvent) {
@@ -213,34 +245,19 @@
     currentY = 'touches' in e ? (e.touches[0]?.clientY ?? currentY) : e.clientY;
     const deltaY = currentY - startY;
 
-    // 计算新的幽灵位置
+    // 计算新的幽灵位置并限制在清单边界内
     let newTop = draggedStartTop + deltaY;
-
-    // 限制在边界内
     const firstPos = initialPositions[0];
     const lastPos = initialPositions[initialPositions.length - 1];
     if (firstPos && lastPos) {
       newTop = Math.max(firstPos.centerY - itemHeight, Math.min(lastPos.centerY, newTop));
     }
 
-    // 更新幽灵位置
-    ghostEl.style.top = `${newTop}px`;
+    ghostEl.style.transform = `translate3d(0, ${newTop - draggedStartTop}px, 0) scale(1.01)`;
 
-    // 计算插入索引
+    // 基于去源后的同行中心点计算最终目标槽位索引（0..items.length-1），修复向下拖动差 1 偏移
     const ghostCenterY = newTop + itemHeight / 2;
-    let newInsertIndex = draggedIndex;
-
-    for (let i = 0; i < initialPositions.length; i++) {
-      if (initialPositions[i].id === draggedId) continue;
-      if (ghostCenterY < initialPositions[i].centerY) {
-        newInsertIndex = i;
-        break;
-      }
-      newInsertIndex = i + 1;
-    }
-
-    // 限制范围
-    newInsertIndex = Math.max(0, Math.min(items.length, newInsertIndex));
+    const newInsertIndex = dragInsertionIndex(initialPositions, draggedId, ghostCenterY);
 
     if (newInsertIndex !== insertIndex) {
       insertIndex = newInsertIndex;
@@ -251,6 +268,7 @@
   function onEnd() {
     if (!draggedId) return;
 
+    const id = draggedId;
     const fromIndex = draggedIndex;
     const toIndex = insertIndex;
 
@@ -264,7 +282,7 @@
     }
 
     cleanup();
-    dispatch('dragend', { id: draggedId });
+    dispatch('dragend', { id });
   }
 
   // 更新所有元素位置
@@ -276,8 +294,8 @@
       if (!el) return;
 
       const offset = calcOffset(index);
-      el.style.transition = 'transform 200ms ease-out';
-      el.style.transform = offset !== 0 ? `translateY(${offset}px)` : '';
+      el.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)';
+      el.style.transform = offset !== 0 ? `translate3d(0, ${offset}px, 0)` : '';
     });
   }
 
@@ -301,6 +319,7 @@
   }
 
   function cleanup() {
+    document.body.classList.remove('things-is-dragging');
     if (ghostEl) {
       ghostEl.remove();
       ghostEl = null;
@@ -320,7 +339,9 @@
     document.removeEventListener('mouseup', onEnd);
     document.removeEventListener('touchmove', onMove);
     document.removeEventListener('touchend', onEnd);
-    document.removeEventListener('touchcancel', onEnd);
+    document.removeEventListener('touchcancel', onCancel);
+    document.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('blur', onCancel);
 
     draggedId = null;
     draggedIndex = -1;
@@ -346,7 +367,10 @@
       border-radius: 8px;
       margin: 0;
       box-sizing: border-box;
-      background: white;
+      background: var(--things-surface-elevated, var(--b3-theme-background));
+      color: var(--b3-theme-on-background);
+      border: 1px solid var(--things-border);
+      will-change: transform;
       transition: none;
     `;
   }
@@ -358,6 +382,8 @@
       class="checklist__item"
       data-sort-id={item.id}
       class:is-dragging={draggedId === item.id}
+      in:cardCollapse|local={{ duration: 150, slideY: -3, disabled: mobile || draggedId !== null }}
+      out:cardCollapse|local={{ duration: 130, disabled: mobile || draggedId !== null }}
       use:registerItemAction={item.id}
     >
       <button
@@ -375,7 +401,7 @@
         placeholder="检查项"
         rows="1"
         bind:value={item.title}
-        use:autoGrow
+        use:autoGrow={item.title}
         on:blur={() => dispatch("change", { items })}
         on:keydown={(e) => handleKeydown(e, item.id)}
       ></textarea>
@@ -416,8 +442,8 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 8px 0;
-      border-bottom: 1px solid var(--b3-border-color);
+      padding: 7px 0;
+      border-bottom: 1px solid var(--things-border-subtle);
 
       &:last-child {
         border-bottom: none;
@@ -433,28 +459,36 @@
       width: 16px;
       height: 16px;
       padding: 0;
-      border: 1.5px solid var(--b3-border-color);
+      border: 1.5px solid var(--things-border-strong);
       border-radius: 50%;
       background: transparent;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.2s;
+      transition:
+        background-color var(--things-transition-fast),
+        border-color var(--things-transition-fast),
+        transform var(--things-transition-fast);
 
       svg {
         width: 10px;
         height: 10px;
-        color: white;
+        color: var(--things-on-accent);
       }
 
       &:hover {
-        border-color: var(--b3-theme-primary);
+        border-color: var(--things-accent);
+        background: var(--things-accent-soft);
       }
 
       &.is-done {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
+        background: var(--things-accent);
+        border-color: var(--things-accent);
+
+        svg {
+          animation: checklist-check-pop 200ms var(--things-ease-spring);
+        }
       }
     }
 
@@ -503,12 +537,12 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      border-radius: 4px;
-      transition: all 0.2s;
+      border-radius: var(--things-radius-xs);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-error-light);
-        color: var(--b3-theme-error);
+        background: var(--things-danger-soft);
+        color: var(--things-danger);
       }
     }
 
@@ -521,8 +555,8 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      border-radius: 4px;
-      transition: all 0.2s;
+      border-radius: var(--things-radius-xs);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       svg {
         width: 14px;
@@ -530,13 +564,34 @@
       }
 
       &:hover {
-        background: var(--b3-theme-surface-light);
-        color: var(--b3-theme-on-surface);
+        background: var(--things-surface-hover);
+        color: var(--b3-theme-on-background);
       }
 
       &:active {
         cursor: grabbing;
       }
+    }
+  }
+
+  @keyframes checklist-check-pop {
+    0% {
+      opacity: 0;
+      transform: scale(0.45);
+    }
+    65% {
+      opacity: 1;
+      transform: scale(1.14);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .checklist__check.is-done svg {
+      animation: none !important;
     }
   }
 </style>

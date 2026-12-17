@@ -1,7 +1,7 @@
 import { tick } from 'svelte';
 
 /** Measure after Svelte applies values and width, before the next paint. */
-export function autoSizeTextarea(node: HTMLTextAreaElement) {
+export function autoSizeTextarea(node: HTMLTextAreaElement, _value?: unknown) {
   let alive = true;
   let width = 0;
   const resize = () => {

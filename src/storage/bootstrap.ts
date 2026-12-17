@@ -102,9 +102,62 @@ async function getBlock(client: SiYuanAVClient, id: string): Promise<any | undef
 }
 
 /** Validates an existing binding only. Never creates documents, tables, or replacement fields. */
-export async function verifyDatabaseBinding(client: SiYuanAVClient, binding: Binding, checkSchema = true): Promise<void> {
+export async function verifyDatabaseBinding(client: SiYuanAVClient, binding: Binding, checkSchema = true, flushIndex = true): Promise<void> {
   validateBinding(binding);
   const specs = getTableSpecs(binding.schemaVersion);
+  const ids = [binding.docId, ...TABLE_NAMES.map(name => binding.tables[name].blockId)];
+  const queryBlocks = () => client.request('/api/query/sql', {
+    stmt: `SELECT id, root_id, box, type, markdown FROM blocks WHERE id IN (${ids.map(id => `'${id}'`).join(',')}) LIMIT ${ids.length}`,
+    mode: 'readonly',
+  });
+  const resolveCarriers = (notebooks: any[], rows: any[]): { doc: any } | { error: string } => {
+    const blocks = new Map(rows.map((row: any) => [row.id, row]));
+    const doc = blocks.get(binding.docId);
+    if (!doc || doc.type !== 'd') {
+      if (notebooks.some((item: any) => item.closed)) return { error: 'Things 数据中心不可访问，存在已关闭的笔记本；请打开后重试，不会新建空库' };
+      return { error: 'Things 数据中心文档不存在或尚未同步，已停止自动新建' };
+    }
+    const notebook = notebooks.find((item: any) => item.id === doc.box);
+    if (!notebook || notebook.closed) return { error: 'Things 数据笔记本不存在或已关闭，请打开实际所在的笔记本' };
+    for (const name of TABLE_NAMES) {
+      const table = binding.tables[name];
+      const carrier = blocks.get(table.blockId);
+      if (!carrier || carrier.box !== doc.box || carrier.type !== 'av' || !String(carrier.markdown || '').includes(table.avId)
+        || (table.docId && table.docId !== carrier.root_id)) {
+        return { error: `Things「${specs[name].name}」的数据库承载块缺失或已替换` };
+      }
+    }
+    return { doc };
+  };
+
+  if (!checkSchema && !flushIndex) {
+    // Hot-path ownership check: run lsNotebooks + readonly SQL query in 1 parallel RTT without
+    // forcing a global SQLite flush. If any block looks missing or stale, lazily flush and re-query
+    // before rejecting so freshly created/moved blocks are never misclassified.
+    const [nbResult, initialRows] = await Promise.all([
+      client.request('/api/notebook/lsNotebooks', {}),
+      queryBlocks(),
+    ]);
+    const notebooks = nbResult?.notebooks;
+    if (!Array.isArray(notebooks)) throw new Error('Things 无法读取笔记本列表');
+    if (!Array.isArray(initialRows)) throw new Error('Things 无法确认数据中心文档是否存在');
+    let checked = resolveCarriers(notebooks, initialRows);
+    if ('error' in checked) {
+      await client.request('/api/sqlite/flushTransaction', {});
+      const [refreshedNb, flushedRows] = await Promise.all([
+        client.request('/api/notebook/lsNotebooks', {}),
+        queryBlocks(),
+      ]);
+      const freshNotebooks = refreshedNb?.notebooks;
+      if (!Array.isArray(freshNotebooks)) throw new Error('Things 无法读取笔记本列表');
+      if (!Array.isArray(flushedRows)) throw new Error('Things 无法确认数据中心文档是否存在');
+      checked = resolveCarriers(freshNotebooks, flushedRows);
+      if ('error' in checked) throw new Error(checked.error);
+    }
+    binding.notebookId = checked.doc.box;
+    return;
+  }
+
   const notebooks = (checkSchema ? await client.request('/api/notebook/lsNotebooks', {})
     : (await Promise.all([client.request('/api/notebook/lsNotebooks', {}), client.request('/api/sqlite/flushTransaction', {})]))[0])?.notebooks;
   if (!Array.isArray(notebooks)) throw new Error('Things 无法读取笔记本列表');
@@ -112,31 +165,13 @@ export async function verifyDatabaseBinding(client: SiYuanAVClient, binding: Bin
   // IDs have already passed validateBinding; keep creation's per-write barriers
   // in getBlock, since freshly written blocks still need their own visibility check.
   if (checkSchema) await client.request('/api/sqlite/flushTransaction', {});
-  const ids = [binding.docId, ...TABLE_NAMES.map(name => binding.tables[name].blockId)];
-  const rows = await client.request('/api/query/sql', {
-    stmt: `SELECT id, root_id, box, type, markdown FROM blocks WHERE id IN (${ids.map(id => `'${id}'`).join(',')}) LIMIT ${ids.length}`,
-    mode: 'readonly',
-  });
+  const rows = await queryBlocks();
   if (!Array.isArray(rows)) throw new Error('Things 无法确认数据中心文档是否存在');
-  const blocks = new Map(rows.map((row: any) => [row.id, row]));
-  const doc = blocks.get(binding.docId);
-  if (!doc || doc.type !== 'd') {
-    if (notebooks.some((item: any) => item.closed)) throw new Error('Things 数据中心不可访问，存在已关闭的笔记本；请打开后重试，不会新建空库');
-    throw new Error('Things 数据中心文档不存在或尚未同步，已停止自动新建');
-  }
-  const notebook = notebooks.find((item: any) => item.id === doc.box);
-  if (!notebook || notebook.closed) throw new Error('Things 数据笔记本不存在或已关闭，请打开实际所在的笔记本');
-  for (const name of TABLE_NAMES) {
-    const table = binding.tables[name];
-    const carrier = blocks.get(table.blockId);
-    if (!carrier || carrier.box !== doc.box || carrier.type !== 'av' || !String(carrier.markdown || '').includes(table.avId)
-      || (table.docId && table.docId !== carrier.root_id)) {
-      throw new Error(`Things「${specs[name].name}」的数据库承载块缺失或已替换`);
-    }
-  }
+  const checked = resolveCarriers(notebooks, rows);
+  if ('error' in checked) throw new Error(checked.error);
   // These independent reads have no write ordering dependency. Validate every
   // table before returning, even though network waits now overlap.
-  if (!checkSchema) { binding.notebookId = doc.box; return; }
+  if (!checkSchema) { binding.notebookId = checked.doc.box; return; }
   const avs = await Promise.all(TABLE_NAMES.map(name => client.getAV(binding.tables[name].avId)));
   for (const [index, name] of TABLE_NAMES.entries()) {
     const table = binding.tables[name];
@@ -150,7 +185,7 @@ export async function verifyDatabaseBinding(client: SiYuanAVClient, binding: Bin
       }
     }
   }
-  binding.notebookId = doc.box;
+  binding.notebookId = checked.doc.box;
 }
 
 function plan(): BootstrapIntent {

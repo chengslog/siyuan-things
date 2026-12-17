@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher, onDestroy, onMount, tick } from "svelte";
-  import { fade } from "svelte/transition";
+  import { cardCollapse } from "@/utils/motion";
   import { autoSizeTextarea as autoGrow } from '@/utils/autoSizeTextarea';
   import { showMessage } from "siyuan";
   import type { Task, Priority, RepeatRule, TaskStatus } from "@/types";
@@ -49,6 +49,10 @@
   // 创建卡显式携带的目标视图上下文（拖 + 切视图与挂载有时序差，优先于 currentView）
   export let presetView: string | undefined = undefined;
   export let presetViewId: string | undefined = undefined;
+  // 标准视图按分类筛选时新建任务，默认继承当前筛选的标签/项目/区域
+  export let presetTags: string[] | undefined = undefined;
+  export let presetProjectId: string | undefined = undefined;
+  export let presetAreaId: string | undefined = undefined;
   // 创建触发方式分开控制：手动新建默认都启用，AI 结果只保留显式按钮。
   export let createOnBlur: boolean = true;
   export let createOnEnter: boolean = true;
@@ -390,14 +394,25 @@
   let touchDragActive = false;
   let suppressMobileClick = false;
 
+  $: hasAnyOpenDropdown = showDatePicker || showDeadlinePicker || showRepeatPicker || showTagPicker || showProjectAreaPicker;
+  let dropdownListenerAttached = false;
+  $: if (typeof document !== 'undefined') {
+    if (hasAnyOpenDropdown && !dropdownListenerAttached) {
+      document.addEventListener('mousedown', handleDropdownOutside, true);
+      dropdownListenerAttached = true;
+    } else if (!hasAnyOpenDropdown && dropdownListenerAttached) {
+      document.removeEventListener('mousedown', handleDropdownOutside, true);
+      dropdownListenerAttached = false;
+    }
+  }
+
   // 初始化
   onMount(() => {
     // 监听其他卡片的展开事件，实现卡片互斥（展开一个时其他自动收起）
     window.addEventListener('card-expanded', handleCardExpanded as EventListener);
-    document.addEventListener('mousedown', handleDropdownOutside, true);
     if (mode === 'edit' && task) {
-      syncTaskDraft(task);
-      syncChecklistDraft(task.id);
+      if (draftTaskId !== task.id) syncTaskDraft(task);
+      if (checklistTaskId !== task.id) syncChecklistDraft(task.id);
       // 注册元素
       if (cardEl) {
         registerItem(task.id, cardEl);
@@ -418,13 +433,23 @@
       // 项目视图：继承插入落点的标题分组（此前缺这步，分组下新建的任务全掉进未分组）
       if (destView === 'project' && presetHeadingId) headingId = presetHeadingId;
       if (destView === 'someday') someday = true;
+      const inheritCurrentFilter = !presetView || presetView === currentView;
+      if (inheritCurrentFilter) {
+        if (presetTags?.length && !prefilledData?.tags?.length) {
+          selectedTags = [...presetTags];
+        }
+        if (!projectId && !areaId) {
+          if (presetProjectId && !prefilledData?.projectId) projectId = presetProjectId;
+          else if (presetAreaId && !prefilledData?.areaId) areaId = presetAreaId;
+        }
+      }
       if (submitCreateGroup) {
         void tick().then(() => { if (!destroyed) titleInput?.focus({ preventScroll: true }); });
       } else if (!collapsedPreview && (!aiPreview || aiPreviewActive)) {
         setTimeout(() => { if (!destroyed) titleInput?.focus(); }, 100);
       }
       if ((mobile || collapsibleCreate) && expanded) {
-        setTimeout(() => { if (!destroyed) document.addEventListener('click', handleOutsideClick); }, 10);
+        scheduleOutsideClickListener();
       }
     }
   });
@@ -447,6 +472,10 @@
     if (moveTimeout) clearTimeout(moveTimeout);
     if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
     if (touchDragTimer) clearTimeout(touchDragTimer);
+    if (typeof outsideClickTimer !== 'undefined' && outsideClickTimer !== null) {
+      clearTimeout(outsideClickTimer);
+      outsideClickTimer = null;
+    }
     // 若组件在完成延迟结束前被销毁（如切换视图），立即完成任务，避免丢失用户的勾选操作
     if (!isDeleting && pendingDone && !completionApplied && !completionInFlight && task && store.tasks.get(task.id)) {
       void applyCompletion(task.id, 'done');
@@ -773,7 +802,6 @@
       showTagPicker = false;
       showRepeatPicker = false;
       showProjectAreaPicker = false;
-      showRepeatPicker = false;
       return;
     }
 
@@ -798,8 +826,9 @@
       return;
     }
     expanded = !expanded;
+    if (expanded) swipeToolsOpen = false;
     if (expanded && mode === 'create' && collapsibleCreate) {
-      setTimeout(() => document.addEventListener('click', handleOutsideClick), 10);
+      scheduleOutsideClickListener();
     } else if (expanded && task) {
       syncTaskDraft(task);
       // 主任务创建会先触发列表渲染，检查项随后才逐条写入。
@@ -807,13 +836,31 @@
       syncChecklistDraft(task.id);
       // 重新加载归属状态，防止外部更新后本地状态不同步
       window.dispatchEvent(new CustomEvent('card-expanded', { detail: { cardId: task.id } }));
-      setTimeout(() => {
-        document.addEventListener('click', handleOutsideClick);
-      }, 10);
+      scheduleOutsideClickListener();
     } else {
       notesExpanded = false; // 收起卡片时重置备注展开状态
-      document.removeEventListener('click', handleOutsideClick);
+      clearOutsideClickListener();
     }
+  }
+
+  let outsideClickTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearOutsideClickListener() {
+    if (outsideClickTimer !== null) {
+      clearTimeout(outsideClickTimer);
+      outsideClickTimer = null;
+    }
+    document.removeEventListener('click', handleOutsideClick);
+  }
+
+  function scheduleOutsideClickListener() {
+    if (outsideClickTimer !== null) clearTimeout(outsideClickTimer);
+    outsideClickTimer = setTimeout(() => {
+      outsideClickTimer = null;
+      if (!destroyed && (expanded || swipeToolsOpen)) {
+        document.addEventListener('click', handleOutsideClick);
+      }
+    }, 10);
   }
 
   // 点击外部关闭
@@ -826,7 +873,9 @@
     if (!cardEl?.contains(target)) {
       showDatePicker = false;
       showDeadlinePicker = false;
+      showRepeatPicker = false;
       showTagPicker = false;
+      showProjectAreaPicker = false;
       if (mode === 'create' && mobile) {
         if (title.trim() || notes.trim() || checklist.some(item => item.title.trim())) {
           void handleCreate();
@@ -836,7 +885,7 @@
       } else if (mode === 'create' && collapsibleCreate) {
         expanded = false;
         notesExpanded = false;
-        document.removeEventListener('click', handleOutsideClick);
+        clearOutsideClickListener();
       } else {
         saveAndCollapse();
       }
@@ -852,17 +901,25 @@
     showTagPicker = false;
     showProjectAreaPicker = false;
     if (mode === 'edit' && task) {
+      if (typeof planChecklistDraft === 'function' && typeof checklistBaseline !== 'undefined' && typeof localChecklist !== 'undefined') {
+        const pendingChecklist = planChecklistDraft(checklistBaseline, localChecklist, checklistBaseline);
+        if (pendingChecklist.updates.length || pendingChecklist.additions.length || pendingChecklist.deletions.length) {
+          void handleChecklistChange(new CustomEvent('change', { detail: { items: localChecklist } }));
+        }
+      }
       const saving = persistDraft(undefined, true);
       expanded = false;
       notesExpanded = false;
-      document.removeEventListener('click', handleOutsideClick);
+      if (typeof clearOutsideClickListener === 'function') clearOutsideClickListener();
+      else document.removeEventListener('click', handleOutsideClick);
       if (!await saving && !destroyed && store.tasks.get(task.id)) {
         expanded = true;
         document.addEventListener('click', handleOutsideClick);
       }
       return;
     }
-    document.removeEventListener('click', handleOutsideClick);
+    if (typeof clearOutsideClickListener === 'function') clearOutsideClickListener();
+    else document.removeEventListener('click', handleOutsideClick);
   }
 
   // 保存标题
@@ -882,9 +939,28 @@
   let imagePreviewDialog: HTMLDialogElement;
   let previewImageUrl = "";
   let previewImageAlt = "图片预览";
-  $: renderedNotes = renderMarkdown(notes);
-  // 检测备注内容是否超过 2 行（需要展开按钮）
-  $: isNotesOverflowing = checkOverflow(notesContentEl);
+  const NOTES_COLLAPSED_MAX_HEIGHT = 104;
+  // 仅在展开查看备注时解析 Markdown + DOMPurify，避免折叠态任务卡片挂载/展开分组时主线程阻塞
+  $: renderedNotes = expanded && mode === 'edit' && !editingNotes && notes.trim() ? renderMarkdown(notes) : "";
+  let isNotesOverflowing = false;
+
+  function observeNotesOverflow(node: HTMLElement, _content: string) {
+    const measure = () => {
+      if (!node.isConnected) return;
+      isNotesOverflowing = node.scrollHeight > NOTES_COLLAPSED_MAX_HEIGHT + 2;
+    };
+    const schedule = () => { void tick().then(measure); };
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(node);
+    schedule();
+    return {
+      update(_next: string) { schedule(); },
+      destroy() {
+        ro?.disconnect();
+        isNotesOverflowing = false;
+      },
+    };
+  }
   // 显示今天/今晚标识的视图（随时、标签、项目、区域）
   $: showTodayIndicator = currentView === 'anytime' || currentView === 'tag' || currentView === 'project' || currentView === 'area';
   // 已完成任务的行首完成日期列（日志、项目、区域、标签视图）；这些视图不再叠加今天图标或开始日期
@@ -897,10 +973,7 @@
     hasStartDateArrived(task?.startDate) || (!!task?.deadline && isTodayTask(task.deadline))
   );
 
-  function checkOverflow(el: HTMLElement | null): boolean {
-    if (!el) return false;
-    return el.scrollHeight > el.clientHeight + 2;
-  }
+
 
   // 判断时间戳是否落在自然日“今天”。
   function isTodayTask(startDate: number): boolean {
@@ -1025,8 +1098,12 @@
       showMessage('任务状态未保存成功，请稍后重试；若提示数据库待恢复，请先重新加载 Things。', 7000);
     } finally {
       completionInFlight = false;
-      pendingDone = false;
-      isMoving = false;
+      const staysInCurrentView =
+        currentView === 'project' || currentView === 'area' || currentView === 'tag' || currentView === 'search';
+      if (!completionApplied || status === 'todo' || staysInCurrentView) {
+        pendingDone = false;
+        isMoving = false;
+      }
     }
   }
 
@@ -1069,7 +1146,7 @@
       moveTimeout = setTimeout(() => {
         moveTimeout = null;
         void applyCompletion(completingId, 'done');
-      }, sinksInCurrentList ? (collapseBeforeSink ? 260 : 180) : 3000);
+      }, sinksInCurrentList ? (collapseBeforeSink ? 220 : 160) : 1200);
     }
   }
 
@@ -1128,7 +1205,7 @@
   }
 
   function handleDropdownOutside(e: MouseEvent) {
-    if (!showDatePicker && !showDeadlinePicker && !showTagPicker && !showProjectAreaPicker) return;
+    if (!showDatePicker && !showDeadlinePicker && !showRepeatPicker && !showTagPicker && !showProjectAreaPicker) return;
     const target = e.target as HTMLElement;
     if (target.closest('.task-card__dropdown')) return;
     // 入口按钮自身负责切换，捕获阶段不要抢先关闭。
@@ -1139,6 +1216,7 @@
     )) return;
     showDatePicker = false;
     showDeadlinePicker = false;
+    showRepeatPicker = false;
     showTagPicker = false;
     showProjectAreaPicker = false;
   }
@@ -1312,7 +1390,7 @@
     isClick = true;
     document.addEventListener('mouseup', cancelMouseDrag);
     window.addEventListener('blur', cancelMouseDrag);
-    if (mode === 'create') return;
+    if (mode === 'create' || (typeof expanded !== 'undefined' && expanded)) return;
     mouseDownEvent = e;
     document.addEventListener('mousemove', handlePendingMouseMove);
     dragTimer = setTimeout(() => startMouseDrag(), 200);
@@ -1420,7 +1498,7 @@
       if (e.cancelable) e.preventDefault();
       suppressMobileClick = true;
       window.dispatchEvent(new CustomEvent('card-expanded', { detail: { cardId: task?.id } }));
-      setTimeout(() => document.addEventListener('click', handleOutsideClick), 10);
+      scheduleOutsideClickListener();
       window.setTimeout(() => { suppressMobileClick = false; }, 500);
     }
     swipeCandidate = false;
@@ -1514,6 +1592,9 @@
         return;
       }
       dispatch("created", { task: newTask });
+      if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('things-task-created', { detail: { id: newTask.id } }));
+      }
 
       // 重置
       title = "";
@@ -1522,9 +1603,10 @@
       deadline = undefined;
       repeatRule = undefined;
       someday = false;
-      selectedTags = [];
-      projectId = currentView === "project" ? currentViewId : undefined;
-      areaId = currentView === "area" ? currentViewId : undefined;
+      const inheritCurrentFilter = !presetView || presetView === currentView;
+      selectedTags = presetTags?.length && inheritCurrentFilter ? [...presetTags] : [];
+      projectId = currentView === "project" ? currentViewId : (inheritCurrentFilter ? presetProjectId : undefined);
+      areaId = currentView === "area" ? currentViewId : (inheritCurrentFilter && !presetProjectId ? presetAreaId : undefined);
       headingId = currentView === "project" ? presetHeadingId : undefined;
       checklist = [{ id: "empty", title: "", completed: false }];
       titleInput?.focus();
@@ -1541,8 +1623,8 @@
 
   // 键盘事件
   function handleKeydown(e: KeyboardEvent) {
-    // 中文输入法组词确认的回车不当作提交
-    if (e.key === "Enter" && (e.isComposing || e.keyCode === 229)) return;
+    // 中文输入法组词期间（Enter 确认候选词 / Escape 取消组词）均不当作卡片提交或关闭
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (!createOnEnter) return;
@@ -1568,7 +1650,9 @@
     if (mode !== 'create' || mobile || isInteracting || !createOnBlur) return;
     setTimeout(() => {
       if (destroyed) return;
-      const activeElement = document.activeElement;
+      if (showDatePicker || showDeadlinePicker || showRepeatPicker || showTagPicker || showProjectAreaPicker) return;
+      const activeElement = document.activeElement as HTMLElement | null;
+      if (activeElement?.closest?.('.task-card__dropdown')) return;
       if (cardEl && !cardEl.contains(activeElement)) {
         const hasContent = title.trim() || notes.trim() || checklist.some(item => item.title.trim());
         if (hasContent) {
@@ -1671,7 +1755,7 @@
         placeholder={mode === 'create' ? "新建待办事项" : "任务标题"}
         rows="1"
         bind:value={title}
-        use:autoGrow
+        use:autoGrow={title}
         on:blur={mode === 'create' ? undefined : saveTitle}
         on:keydown={handleKeydown}
         on:click|stopPropagation
@@ -1683,7 +1767,7 @@
         </div>
         {#if !mobile && subtitleDisplay}
           <span class="task-card__subtitle">
-            <Icon name={subtitleDisplay.icon} size={13} />
+            <Icon name={subtitleDisplay.icon} size={11} />
             <span class="task-card__subtitle-name">{subtitleDisplay.name}</span>
           </span>
         {/if}
@@ -1701,7 +1785,7 @@
           {#if repeatRule}<span title="重复任务">↻</span>{/if}
         </div>
         {#if swipeToolsOpen}
-          <input class="task-card__selection-mark" type="radio" checked aria-label="当前选中的任务" tabindex="-1" on:click|stopPropagation={() => { swipeToolsOpen = false; }} />
+          <input class="task-card__selection-mark" type="radio" checked aria-label="当前选中的任务" tabindex="-1" on:click|stopPropagation={() => { void saveAndCollapse(); }} />
         {/if}
       {:else}
       <div class="task-card__aux">
@@ -1730,8 +1814,10 @@
           {#if selectedTags.length > 0}
             <span class="task-card__aux-item task-card__tags-inline" title={tags.length ? `标签：${tags.map((t) => t.name).join('、')}` : '标签'}>
               {#each tags as tag}
-                <span class="task-card__tag-dot" style="background: {tag.color || '#999'}"></span>
-                <span class="task-card__tag-name">{tag.name}</span>
+                <span class="task-card__tag-chip">
+                  <span class="task-card__tag-dot" style="background: {tag.color || '#999'}"></span>
+                  <span class="task-card__tag-name">{tag.name}</span>
+                </span>
               {/each}
             </span>
           {/if}
@@ -1768,7 +1854,7 @@
 
   <!-- 展开详情 -->
   {#if expanded}
-    <div class="task-card__details" on:click|stopPropagation transition:fade={{ duration: mobile ? 0 : 150 }}>
+    <div class="task-card__details" on:click|stopPropagation transition:cardCollapse|local={{ duration: 190, disabled: mobile }}>
       {#if pendingCreateGroup}
         {#if createError}
           <div class="task-card__draft-conflict" role="alert">
@@ -1812,7 +1898,7 @@
               class="task-card__notes"
               bind:this={notesArea}
               bind:value={notes}
-              use:autoGrow
+              use:autoGrow={notes}
               on:blur={handleNotesBlur}
               on:paste={handleNotesPaste}
               on:dragover|preventDefault
@@ -1825,7 +1911,7 @@
         {:else}
           <div class="task-card__notes-wrap" class:task-card__notes-wrap--has-content={notes.trim()} on:mousedown|stopPropagation on:mouseup|stopPropagation on:click|stopPropagation={handleNotesDisplayClick}>
             {#if notes.trim()}
-              <div class="task-card__notes-md" class:is-expanded={notesExpanded} bind:this={notesContentEl}>{@html renderedNotes}</div>
+              <div class="task-card__notes-md" class:is-expanded={notesExpanded} bind:this={notesContentEl} use:observeNotesOverflow={renderedNotes}>{@html renderedNotes}</div>
               <button class="task-card__notes-edit" on:click|stopPropagation={startEditNotes} title="编辑备注">
                 <Icon name="iconThingsPencil" size={12} />
               </button>
@@ -1844,7 +1930,7 @@
           class="task-card__notes"
           bind:this={notesArea}
           bind:value={notes}
-          use:autoGrow
+          use:autoGrow={notes}
           on:paste={handleNotesPaste}
           on:dragover|preventDefault
           on:drop={handleNotesDrop}
@@ -1895,6 +1981,20 @@
           {/if}
         </div>
         <div class="task-card__mobile-primary-slot" aria-label="任务属性操作"></div>
+        {#if mode === 'create'}
+          <div class="task-card__mobile-create-actions">
+            <button type="button" class="task-card__collapse-btn" disabled={isCreating} on:click|stopPropagation={cancelCreate}>取消</button>
+            <button
+              type="button"
+              class="task-card__create-btn"
+              disabled={isCreating}
+              on:mousedown|preventDefault|stopPropagation
+              on:click|stopPropagation={handleCreate}
+            >
+              {isCreating ? "添加中…" : createButtonLabel}
+            </button>
+          </div>
+        {/if}
         </div>
       {/if}
       {#if !mobile}
@@ -1920,6 +2020,7 @@
                 <div class="task-card__dropdown" use:smartPosition>
                   <DatePicker
                     timestamp={startDate}
+                    {someday}
                     on:change={handleDateChange}
                     on:close={() => showDatePicker = false}
                   />
@@ -1978,7 +2079,7 @@
                 class="task-card__tag-btn"
                 on:click|stopPropagation={() => { showDeadlinePicker = !showDeadlinePicker; showDatePicker = false; showTagPicker = false; showProjectAreaPicker = false; }}
               >
-                <Icon name={deadlineDisplay.icon} size={12} color="#dc2626" />
+                <Icon name={deadlineDisplay.icon} size={12} color="var(--things-danger)" />
                 <span>{deadlineDisplay.text}</span>
               </button>
               <button class="task-card__tag-remove" on:click|stopPropagation={clearDeadline}>×</button>
@@ -2069,6 +2170,7 @@
                 <div class="task-card__dropdown task-card__dropdown--right" use:smartPosition>
                   <DatePicker
                     timestamp={startDate}
+                    {someday}
                     on:change={handleDateChange}
                     on:close={() => showDatePicker = false}
                   />
@@ -2235,7 +2337,7 @@
             </button>
           {/if}
 
-          {#if mode === 'create' && (showCreateButton || mobile)}
+          {#if mode === 'create' && showCreateButton}
             <button
               class="task-card__create-btn"
               disabled={isCreating}
@@ -2244,9 +2346,6 @@
             >
               {isCreating ? "添加中…" : createButtonLabel}
             </button>
-            {#if mobile}
-              <button class="task-card__collapse-btn" disabled={isCreating} on:click|stopPropagation={cancelCreate}>取消</button>
-            {/if}
           {/if}
         </div>
 
@@ -2274,7 +2373,7 @@
                 </button>
                 {#if showDatePicker}
                   <div class="task-card__dropdown" use:taskPickerPosition>
-                    <DatePicker timestamp={startDate} showClear={false} on:change={handleDateChange} on:close={closeMobilePicker} />
+                    <DatePicker timestamp={startDate} {someday} showClear={false} on:change={handleDateChange} on:close={closeMobilePicker} />
                     {#if startDate || someday}<button class="task-card__sheet-clear" on:click={() => { clearStartDate(); closeMobilePicker(); }}>移除日期</button>{/if}
                   </div>
                 {/if}
@@ -2397,20 +2496,27 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    padding: 10px;
+    padding: 10px 12px;
     margin-bottom: 10px;
-    border: 1px solid var(--b3-theme-primary);
-    border-radius: 6px;
+    border: 1px solid var(--things-accent-border-strong);
+    border-radius: var(--things-radius-sm);
+    background: var(--things-accent-soft);
     font-size: 12px;
 
     span { flex-basis: 100%; }
     button {
-      border: 1px solid var(--b3-border-color);
-      border-radius: 4px;
-      padding: 4px 8px;
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-xs);
+      padding: 4px 10px;
       background: var(--b3-theme-background);
       color: var(--b3-theme-on-background);
       cursor: pointer;
+      transition: background-color var(--things-transition-fast), border-color var(--things-transition-fast);
+
+      &:hover {
+        border-color: var(--things-accent-border-strong);
+        background: var(--things-surface-hover);
+      }
     }
   }
 
@@ -2474,30 +2580,28 @@
 
   .task-card {
     background: transparent;
-    border: none;
-    border-radius: 8px;
-    padding: 10px;
+    border: 1px solid transparent;
+    border-radius: var(--things-radius-md);
+    padding: 9px 10px;
     margin-bottom: 2px;
     cursor: pointer;
     transition:
-      background-color 180ms ease,
-      opacity 180ms ease,
-      padding 180ms ease,
-      margin 180ms ease,
-      border-radius 180ms ease,
-      box-shadow 180ms ease;
+      background-color var(--things-transition-fast),
+      border-color var(--things-transition-fast),
+      opacity var(--things-transition),
+      box-shadow var(--things-transition);
 
     &:hover {
-      background: var(--b3-theme-surface-light);
+      background: var(--things-surface-hover);
     }
 
     &.is-create {
-      background: var(--b3-theme-background);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);
-      border-radius: 16px;
-      border: none;
+      background: var(--things-surface-elevated);
+      box-shadow: var(--things-shadow-card);
+      border-radius: var(--things-radius-lg);
+      border: 1px solid var(--things-border);
       padding: 16px 20px;
-      margin: 8px;
+      margin: 10px 4px;
       cursor: default;
       position: relative;
       z-index: 10;
@@ -2505,19 +2609,19 @@
 
     &.is-collapsible-create:not(.is-expanded) {
       padding: 10px 12px;
-      margin: 4px 8px;
-      border-radius: 10px;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.07);
+      margin: 4px 0;
+      border-radius: var(--things-radius-md);
+      box-shadow: none;
       cursor: pointer;
     }
 
     &.is-collapsed-preview {
       padding: 10px 12px;
-      margin: 4px 8px;
-      border-radius: 10px;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-      border: 1px solid rgba(82, 165, 110, 0.16);
-      background: rgba(82, 165, 110, 0.045);
+      margin: 4px 0;
+      border-radius: var(--things-radius-md);
+      box-shadow: none;
+      border: 1px solid var(--things-success-border);
+      background: var(--things-success-soft);
       pointer-events: none;
 
       .task-card__title {
@@ -2533,12 +2637,12 @@
       min-width: 0;
       max-width: 48%;
       margin-top: 1px;
-      padding: 3px 7px;
-      border-radius: 999px;
+      padding: 3px 8px;
+      border-radius: var(--things-radius-pill);
       font-size: 11px;
       font-weight: 500;
-      color: #4f9566;
-      background: rgba(82, 165, 110, 0.1);
+      color: var(--things-success);
+      background: var(--things-success-soft);
     }
 
     &__collapsed-status-label {
@@ -2549,12 +2653,12 @@
     }
 
     &.is-done {
-      opacity: 0.6;
+      opacity: 0.62;
     }
 
     &.is-moving {
-      opacity: 0.4;
-      background: var(--b3-theme-surface-light);
+      opacity: 0.52;
+      background: transparent;
     }
 
     &.is-dragging {
@@ -2564,20 +2668,20 @@
 
     &.is-moving-out {
       opacity: 0.5;
-      background: var(--b3-list-hover);
-      transition: opacity 0.3s ease, background 0.3s ease;
+      background: var(--things-surface-hover);
+      transition: opacity 0.28s ease, background-color 0.28s ease;
       pointer-events: none;
     }
 
     &.is-expanded {
-      background: var(--b3-theme-background);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);
-      border-radius: 16px;
-      border: none;
+      background: var(--things-surface-elevated);
+      box-shadow: var(--things-shadow-card);
+      border-radius: var(--things-radius-lg);
+      border: 1px solid var(--things-border);
       padding: 16px 20px;
       position: relative;
       z-index: 10;
-      margin: 8px 12px;
+      margin: 10px 4px;
     }
 
     // 手机端保持单列全宽，展开卡片不能继续使用桌面端的大外边距。
@@ -2695,11 +2799,6 @@
         opacity: .65;
         span { display: inline-flex; }
         &:empty { display: none; }
-      }
-      .task-card__mobile-submit {
-        display: flex;
-        gap: 8px;
-        .task-card__create-btn, .task-card__collapse-btn { flex: 1 1 0; width: auto; min-width: 0; }
       }
       .task-card__check { position: relative; }
       .task-card__check::before { content: ''; position: absolute; inset: -12px -8px; }
@@ -2841,6 +2940,10 @@
           animation: things-editor-reveal 180ms ease-out;
         }
 
+        :global(html[data-theme-mode="dark"]) & {
+          box-shadow: 0 10px 32px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .08);
+        }
+
       }
       @at-root .task-card__mobile-more {
         display: flex;
@@ -2906,6 +3009,22 @@
         :global(.task-card__tool-label) { display: none; }
       }
       .task-card__mobile-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+      .task-card__mobile-create-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: 1 0 100%;
+        width: 100%;
+        margin-top: 4px;
+
+        .task-card__collapse-btn,
+        .task-card__create-btn {
+          flex: 1 1 0;
+          width: auto;
+          margin-left: 0;
+          min-height: 44px;
+        }
+      }
 
       .task-card__action-group {
         width: 52px;
@@ -2992,13 +3111,13 @@
       gap: 10px;
     }
 
-    // 标题与所属项目/区域同行展示（项目名灰色小字跟在标题后），保持单行紧凑
+    // 标题与所属项目/区域同行展示：归属弱化为轻盈次级胶囊，让视线聚焦任务标题
     &__info {
       flex: 1;
       min-width: 0;
       display: flex;
-      align-items: baseline;
-      gap: 8px;
+      align-items: center;
+      gap: 10px;
     }
 
     &__subtitle {
@@ -3006,12 +3125,27 @@
       align-items: center;
       gap: 4px;
       flex: 0 1 auto;
-      max-width: 50%;
+      max-width: 42%;
       min-width: 0;
-      font-size: 13px;
-      font-weight: 400;
+      padding: 1px 8px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 18px;
       color: var(--b3-theme-on-surface-light);
       white-space: nowrap;
+      transition:
+        background-color var(--things-transition-fast),
+        border-color var(--things-transition-fast),
+        color var(--things-transition-fast);
+
+      .task-card:hover & {
+        background: var(--b3-theme-background);
+        border-color: var(--things-border);
+        color: var(--b3-theme-on-surface);
+      }
     }
 
     &__subtitle-name {
@@ -3024,18 +3158,25 @@
     &__aux {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       flex-shrink: 0;
-      margin-top: 3px;
+      margin-top: 1px;
+      align-self: center;
     }
 
     &__aux-item {
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--b3-theme-on-surface-light);
+      opacity: 0.72;
       white-space: nowrap;
+      transition: opacity var(--things-transition-fast), color var(--things-transition-fast);
+
+      .task-card:hover & {
+        opacity: 1;
+      }
     }
 
     &__copy-btn {
@@ -3054,13 +3195,13 @@
       }
 
       &.is-copied {
-        color: #4f9566;
-        background: rgba(82, 165, 110, 0.1);
+        color: var(--things-success);
+        background: var(--things-success-soft);
       }
 
       &.is-failed {
-        color: #b42318;
-        background: rgba(180, 35, 24, 0.08);
+        color: var(--things-danger);
+        background: var(--things-danger-soft);
       }
 
       &--compact {
@@ -3073,17 +3214,21 @@
         margin: -3px 0 -3px 2px;
         padding: 0;
         border: 0;
-        border-radius: 7px;
+        border-radius: var(--things-radius-xs);
         background: transparent;
         color: var(--b3-theme-on-surface-light);
         cursor: pointer;
-        opacity: 0.48;
-        transition: opacity 160ms ease, color 160ms ease, background 160ms ease, border-color 160ms ease;
+        opacity: 0;
+        transition: opacity var(--things-transition-fast), color var(--things-transition-fast), background-color var(--things-transition-fast);
+
+        .task-card:hover & {
+          opacity: 0.62;
+        }
 
         &:hover,
         &:focus-visible {
           opacity: 1;
-          color: var(--b3-theme-primary);
+          color: var(--things-accent);
           background: var(--b3-theme-background);
           outline: none;
         }
@@ -3095,37 +3240,61 @@
       }
     }
 
-    // 收缩态标签内联显示（彩色圆点 + 标签名）
+    // 收缩态标签内联显示（独立轻胶囊：彩色圆点 + 标签名）
     &__tags-inline {
+      gap: 5px;
+      opacity: 1;
+    }
+
+    &__tag-chip {
+      display: inline-flex;
+      align-items: center;
       gap: 4px;
+      padding: 1px 7px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      line-height: 17px;
     }
 
     &__tag-dot {
-      width: 8px;
-      height: 8px;
+      width: 6.5px;
+      height: 6.5px;
       border-radius: 50%;
       flex-shrink: 0;
     }
 
     &__tag-name {
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--b3-theme-on-surface);
     }
 
     &__aux-deadline {
-      color: #dc2626;
+      opacity: 1;
+      color: var(--things-danger);
+      font-variant-numeric: tabular-nums;
 
       &.is-overdue {
+        padding: 1px 7px;
+        border-radius: var(--things-radius-pill);
+        border: 1px solid var(--things-danger-border);
+        background: var(--things-danger-soft);
         font-weight: 600;
+        line-height: 17px;
       }
     }
 
-    // 提醒徽章（具体时刻）：与日程行时间列同蓝色，醒目但不抢眼
-    // 收缩态开始时间徽章：琥珀色 = 开始提醒（与展开态开始提醒胶囊、选择器铃铛同义）
+    // 收缩态开始时间徽章：琥珀色轻胶囊 = 开始提醒
     &__aux-time {
-      color: #b45309;
+      opacity: 1;
+      padding: 1px 7px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-warning-border);
+      background: var(--things-warning-soft);
+      color: var(--things-warning);
       font-weight: 600;
       font-variant-numeric: tabular-nums;
+      line-height: 17px;
     }
 
     // 日志、项目、区域和标签视图行首完成日期列：固定宽度保证各行复选框对齐
@@ -3163,32 +3332,47 @@
 
     &__check {
       flex-shrink: 0;
-      width: 18px;
-      height: 18px;
-      margin-top: 3px;
+      width: 17px;
+      height: 17px;
+      margin-top: 2.5px;
       padding: 0;
-      border: 1.5px solid var(--b3-border-color);
+      border: 1.5px solid var(--things-border-strong);
       border-radius: 5px;
       background: transparent;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.2s;
+      transition:
+        background-color var(--things-transition-fast),
+        border-color var(--things-transition-fast),
+        box-shadow var(--things-transition-fast),
+        transform var(--things-transition-fast);
 
       svg {
         width: 10px;
         height: 10px;
-        color: white;
+        color: var(--things-on-accent);
       }
 
       &:hover {
-        border-color: #3b82f6;
+        border-color: var(--things-accent);
+        background: var(--things-accent-soft);
+        box-shadow: 0 0 0 3px var(--things-accent-soft);
+      }
+
+      &:active {
+        transform: scale(0.86);
       }
 
       &.is-checked {
-        background: #3b82f6;
-        border-color: #3b82f6;
+        background: var(--things-accent);
+        border-color: var(--things-accent);
+        animation: things-box-pop 190ms var(--things-ease-spring);
+
+        svg {
+          animation: things-check-pop 210ms var(--things-ease-spring);
+        }
       }
     }
 
@@ -3197,8 +3381,8 @@
       width: 18px;
       height: 18px;
       margin-top: 2px;
-      border: 1.5px solid var(--b3-border-color);
-      border-radius: 5px;
+      border: 1.5px solid var(--things-border-strong);
+      border-radius: var(--things-radius-xs);
     }
 
     &__aux-remove {
@@ -3219,7 +3403,7 @@
 
       &:hover {
         opacity: 1;
-        background: rgba(0, 0, 0, 0.08);
+        background: var(--things-surface-hover);
       }
     }
 
@@ -3231,29 +3415,30 @@
       flex-shrink: 0;
       width: auto;
       height: 20px;
-      padding: 0 6px;
+      padding: 0 7px;
       margin-top: 2px;
-      border-radius: 999px;
+      border-radius: var(--things-radius-pill);
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      border: 1px solid rgba(74, 138, 244, 0.32);
-      background: rgba(74, 138, 244, 0.08);
-      color: #4a8af4;
-      font-size: 9px;
-      font-weight: 400;
+      border: 1px solid var(--things-accent-border);
+      background: var(--things-accent-soft);
+      color: var(--things-accent-text);
+      font-size: 10.5px;
+      font-weight: 500;
       line-height: 1;
 
       &.is-added {
-        border-color: rgba(82, 165, 110, 0.24);
-        background: rgba(82, 165, 110, 0.08);
-        color: #4f9566;
+        border-color: var(--things-success-border);
+        background: var(--things-success-soft);
+        color: var(--things-success);
       }
     }
 
     &__title {
-      font-size: 16px;
-      font-weight: 500;
+      font-size: 14.5px;
+      font-weight: 480;
+      line-height: 1.48;
       color: var(--b3-theme-on-background);
       // 收缩态单行 + 省略号（换行只在编辑态的输入框里）
       white-space: nowrap;
@@ -3261,21 +3446,17 @@
       text-overflow: ellipsis;
       min-width: 0;
       flex: 1;
+      transition: color var(--things-transition), opacity var(--things-transition);
 
       &.is-done {
         text-decoration: line-through;
         color: var(--b3-theme-on-surface-light);
-        opacity: 0.7;
+        opacity: 0.72;
       }
     }
 
-    // 随时视图中的今天任务黄色星标
-    &__today-star {
-      flex-shrink: 0;
-    }
-
     // 随时视图中的今天/今晚标识（勾选框和标题之间）
-    &__today-indicator {
+    :global(.task-card__today-indicator) {
       flex-shrink: 0;
     }
 
@@ -3286,64 +3467,25 @@
       justify-content: flex-start;
       flex-shrink: 0;
       min-width: 20px;
-      margin-top: 4px;
+      margin-top: 3px;
     }
 
     &__title-input {
       flex: 1;
-      font-size: 15px;
+      font-size: 15.5px;
       font-weight: 600;
       font-family: inherit;
-      line-height: 1.4;
+      line-height: 1.45;
       color: var(--b3-theme-on-background);
       border: none;
       outline: none;
-      padding: 2px 0;
+      padding: 1px 0;
       background: transparent;
       min-width: 0;
       resize: none; // 靠 autoGrow 自动增高
       overflow: hidden;
       word-break: break-word;
       white-space: pre-wrap;
-    }
-
-    &__date-badge {
-      font-size: 11px;
-      color: var(--b3-theme-on-surface-light);
-      padding: 2px 8px;
-      background: var(--b3-theme-surface-light);
-      border-radius: 4px;
-      flex-shrink: 0;
-    }
-
-    &__notes-preview {
-      margin-top: 6px;
-      padding-left: 28px;
-      font-size: 13px;
-      color: var(--b3-theme-on-surface-light);
-      line-height: 1.5;
-      white-space: pre-wrap;
-      word-break: break-word;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-
-    &__tags-preview {
-      margin-top: 6px;
-      padding-left: 28px;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-    }
-
-    &__tag {
-      font-size: 11px;
-      padding: 2px 8px;
-      background: var(--b3-theme-surface-light);
-      color: var(--b3-theme-on-surface-light);
-      border-radius: 10px;
     }
 
     &__details {
@@ -3445,16 +3587,20 @@
     &__notes-wrap {
       position: relative;
       border: 1px solid transparent;
-      border-radius: 6px;
-      padding: 8px;
+      border-radius: var(--things-radius-sm);
+      padding: 8px 10px;
       cursor: pointer;
+      transition: border-color var(--things-transition-fast), background-color var(--things-transition-fast);
 
       &--has-content {
-        border-color: var(--b3-border-color);
+        border-color: var(--things-border-subtle);
+        background: var(--things-surface-subtle);
       }
 
       &--editing {
-        border-color: var(--b3-theme-on-surface-light);
+        border-color: var(--things-accent-border-strong);
+        background: var(--b3-theme-background);
+        box-shadow: var(--things-focus-ring);
         cursor: default;
       }
 
@@ -3472,26 +3618,29 @@
       width: 22px;
       height: 22px;
       padding: 0;
-      border: none;
-      background: transparent;
+      border: 1px solid var(--things-border-subtle);
+      background: color-mix(in srgb, var(--things-surface-elevated) 90%, transparent);
+      backdrop-filter: blur(4px);
       cursor: pointer;
       color: var(--b3-theme-on-surface-light);
       font-size: 13px;
       display: flex;
       align-items: center;
       justify-content: center;
-      border-radius: 4px;
+      border-radius: 5px;
       transition: all 0.2s;
       opacity: 0;
 
-      .task-card__notes-wrap:hover & {
+      .task-card__notes-wrap:hover &,
+      &:focus-visible {
         opacity: 1;
       }
     }
 
     &__notes-edit:hover,
     &__notes-done:hover {
-      background: var(--b3-theme-surface-light);
+      background: var(--things-surface-elevated);
+      border-color: var(--things-border);
       color: var(--b3-theme-on-background);
     }
 
@@ -3502,23 +3651,26 @@
     &__notes-expand {
       position: absolute;
       top: 4px;
-      right: 30px; // 编辑按钮右侧，编辑按钮在 right: 4px
+      right: 30px; // 编辑按钮左侧，编辑按钮在 right: 4px
       padding: 2px 8px;
-      border: none;
-      background: transparent;
+      border: 1px solid var(--things-border-subtle);
+      background: color-mix(in srgb, var(--things-surface-elevated) 90%, transparent);
+      backdrop-filter: blur(4px);
       color: var(--b3-theme-on-surface-light);
       font-size: 11px;
-      border-radius: 4px;
+      border-radius: 5px;
       cursor: pointer;
       transition: all 0.2s;
       opacity: 0;
 
-      .task-card__notes-wrap:hover & {
+      .task-card__notes-wrap:hover &,
+      &:focus-visible {
         opacity: 1;
       }
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-elevated);
+        border-color: var(--things-border);
         color: var(--b3-theme-on-background);
       }
     }
@@ -3533,12 +3685,6 @@
       }
     }
 
-    &__tags {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-    }
-
     &__subtasks {
       margin-top: 4px;
     }
@@ -3549,8 +3695,8 @@
       justify-content: space-between;
       gap: 8px;
       margin-top: 4px;
-      padding-top: 8px;
-      border-top: 1px solid var(--b3-border-color);
+      padding-top: 10px;
+      border-top: 1px solid var(--things-border-subtle);
     }
 
     &__toolbar-left {
@@ -3571,46 +3717,52 @@
 
     &__ai-warning {
       margin-bottom: 8px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      background: var(--b3-card-warning-background, #fff7e6);
-      color: var(--b3-card-warning-color, #8a5a00);
-      font-size: 11px;
+      padding: 7px 10px;
+      border: 1px solid var(--things-warning-border);
+      border-radius: var(--things-radius-sm);
+      background: var(--things-warning-soft);
+      color: var(--things-warning);
+      font-size: 12px;
       line-height: 1.5;
     }
 
     &__create-btn {
-      min-width: 56px;
-      height: 28px;
+      min-width: 60px;
+      height: 30px;
       margin-left: 4px;
-      padding: 0 12px;
+      padding: 0 13px;
       border: 0;
-      border-radius: 7px;
-      background: var(--b3-theme-primary);
-      color: var(--b3-theme-on-primary);
+      border-radius: var(--things-radius-sm);
+      background: var(--things-accent);
+      color: var(--things-on-accent);
       font: inherit;
-      font-size: 12px;
+      font-size: 12.5px;
+      font-weight: 600;
       cursor: pointer;
+      transition: filter var(--things-transition-fast), transform var(--things-transition-fast);
 
-      &:hover { filter: brightness(0.94); }
-      &:disabled { opacity: 0.6; cursor: default; }
+      &:hover { filter: brightness(1.06); }
+      &:active { transform: scale(0.97); }
+      &:disabled { opacity: 0.55; cursor: default; }
     }
 
     &__tag-item {
       display: flex;
       align-items: center;
       gap: 2px;
-      background: var(--b3-theme-surface-light);
-      border-radius: 12px;
-      padding: 2px 4px 2px 8px;
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      border-radius: var(--things-radius-pill);
+      padding: 2px 5px 2px 9px;
       font-size: 12px;
       position: relative;
 
       &--reminder {
         gap: 4px;
         padding: 2px 8px;
-        background: color-mix(in srgb, var(--b3-theme-warning) 15%, transparent);
-        color: var(--b3-theme-warning);
+        border-color: var(--things-warning-border);
+        background: var(--things-warning-soft);
+        color: var(--things-warning);
         font-variant-numeric: tabular-nums;
       }
 
@@ -3618,16 +3770,18 @@
       &--reminder-deadline {
         gap: 4px;
         padding: 2px 8px;
-        background: color-mix(in srgb, var(--b3-theme-error) 14%, transparent);
-        color: var(--b3-theme-error);
+        border-color: var(--things-danger-border);
+        background: var(--things-danger-soft);
+        color: var(--things-danger);
         font-variant-numeric: tabular-nums;
       }
 
       &.is-overdue {
-        background: color-mix(in srgb, var(--b3-theme-error) 14%, transparent);
+        border-color: var(--things-danger-border);
+        background: var(--things-danger-soft);
 
         .task-card__tag-btn {
-          color: var(--b3-theme-error);
+          color: var(--things-danger);
         }
       }
     }
@@ -3640,10 +3794,6 @@
       position: relative;
     }
 
-    &__flag {
-      color: #dc2626;
-    }
-
     &__tag-btn {
       display: flex;
       align-items: center;
@@ -3654,10 +3804,11 @@
       padding: 2px 4px;
       font-size: 12px;
       color: var(--b3-theme-on-surface);
-      border-radius: 8px;
+      border-radius: var(--things-radius-sm);
+      transition: background-color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-list-hover);
+        background: var(--things-surface-hover);
       }
     }
 
@@ -3673,10 +3824,11 @@
       color: var(--b3-theme-on-surface-light);
       font-size: 12px;
       border-radius: 50%;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-list-hover);
-        color: #dc2626;
+        background: var(--things-danger-soft);
+        color: var(--things-danger);
       }
     }
 
@@ -3688,23 +3840,24 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      width: 32px;
-      height: 32px;
+      width: 30px;
+      height: 30px;
       border: none;
       background: transparent;
       cursor: pointer;
-      border-radius: 6px;
+      border-radius: var(--things-radius-sm);
       font-size: 14px;
       color: var(--b3-theme-on-surface-light);
-      transition: all 0.2s;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
+        color: var(--b3-theme-on-background);
       }
 
       &.is-active {
-        color: var(--b3-theme-primary);
-        background: var(--b3-theme-primary-lighter);
+        color: var(--things-accent-text);
+        background: var(--things-accent-soft);
       }
 
       &--delete {
@@ -3712,8 +3865,8 @@
         color: var(--b3-theme-on-surface-light);
 
         &:hover {
-          background: color-mix(in srgb, var(--b3-theme-error) 14%, transparent);
-          color: var(--b3-theme-error);
+          background: var(--things-danger-soft);
+          color: var(--things-danger);
         }
       }
     }
@@ -3723,24 +3876,79 @@
       top: 100%;
       left: 0;
       z-index: 100;
-      background: var(--b3-theme-background);
-      border: 1px solid var(--b3-border-color);
-      border-radius: 8px;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+      background: var(--things-surface-elevated);
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-md);
+      box-shadow: var(--things-shadow-popover);
       padding: 8px;
-      margin-top: 4px;
+      margin-top: 6px;
+      transform-origin: top center;
+      animation: things-dropdown-in 130ms var(--things-ease);
 
       &--right {
         left: auto;
         right: 0;
+      }
+
+      :global(.things-mobile-sheet) & {
+        animation: none;
       }
     }
 
   }
 
   @keyframes task-ai-focus {
-    0%, 35% { background: rgba(59, 127, 240, 0.18); box-shadow: 0 0 0 3px rgba(59, 127, 240, 0.16); }
+    0%, 35% {
+      background: var(--things-accent-soft);
+      box-shadow: 0 0 0 3px var(--things-accent-soft);
+    }
     100% { background: transparent; box-shadow: none; }
+  }
+
+  @keyframes things-box-pop {
+    0% {
+      transform: scale(0.9);
+    }
+    55% {
+      transform: scale(1.07);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  @keyframes things-check-pop {
+    0% {
+      opacity: 0;
+      transform: scale(0.42);
+    }
+    65% {
+      opacity: 1;
+      transform: scale(1.15);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes things-dropdown-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -3px, 0) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .task-card__check.is-checked,
+    .task-card__check.is-checked svg,
+    .task-card__dropdown {
+      animation: none !important;
+    }
   }
 
   .task-card__repeat-icon {
@@ -3753,7 +3961,7 @@
   }
 
   .task-card__repeat-menu {
-    width: 172px;
+    width: 176px;
     padding: 6px;
   }
 
@@ -3763,17 +3971,23 @@
     align-items: center;
     justify-content: space-between;
     border: 0;
-    border-radius: 6px;
-    padding: 7px 9px;
+    border-radius: var(--things-radius-sm);
+    padding: 7px 10px;
     color: var(--b3-theme-on-background);
     background: transparent;
     cursor: pointer;
+    font: inherit;
     font-size: 13px;
+    transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
   }
 
-  .task-card__repeat-menu button:hover,
+  .task-card__repeat-menu button:hover {
+    background: var(--things-surface-hover);
+  }
+
   .task-card__repeat-menu button.is-active {
-    background: var(--b3-list-hover);
-    color: var(--b3-theme-primary);
+    background: var(--things-accent-soft);
+    color: var(--things-accent-text);
+    font-weight: 600;
   }
 </style>

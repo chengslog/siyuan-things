@@ -25,6 +25,7 @@ console.log("buildTarget=>", buildTarget);
 
 export default defineConfig(buildTarget === "kernel" ? {
     build: {
+        target: "es2020",
         outDir: outputDir,
         emptyOutDir: false,
         minify: true,
@@ -38,7 +39,7 @@ export default defineConfig(buildTarget === "kernel" ? {
         },
         rollupOptions: {
             plugins: isDev ? [
-                watchExternalFiles(["src/kernel.ts"])
+                watchExternalFiles(["src/kernel.ts", "src/kernel/**"])
             ] : [
                 cleanupDistFiles({
                     patterns: ["i18n/*.yaml", "i18n/*.md", "README.zh-CN.md", "docs/agent-learning-plan.zh-CN.md"],
@@ -76,7 +77,8 @@ export default defineConfig(buildTarget === "kernel" ? {
         viteStaticCopy({
             targets: [
                 { src: "./README*.md", dest: "./" },
-                { src: ["./docs/kernel-plugin*.md", "./docs/marketplace-release.zh-CN.md", "./docs/versioning*.md"], dest: "./docs" },
+                { src: ["./docs/kernel-plugin*.md", "./docs/agent-integration*.md", "./docs/marketplace-release.zh-CN.md", "./docs/versioning*.md"], dest: "./docs" },
+                { src: "./docs/codex-skill/siyuan-things", dest: "./docs/codex-skill" },
                 { src: "./plugin.json", dest: "./" },
                 { src: "./preview.png", dest: "./" },
                 { src: "./icon.png", dest: "./" },

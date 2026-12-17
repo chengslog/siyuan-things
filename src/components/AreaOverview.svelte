@@ -1,10 +1,11 @@
 <script lang="ts">
   /**
-   * 区域总览：全部区域一览（项目数/任务数），点击进区域页。
+   * 区域总览：全部区域一览（项目数/待办数 + 备注摘要），点击进区域页。
    */
   import type { StoreManager } from "@/stores";
   import type { Area } from "@/types";
   import { Icon } from "@/icons";
+  import { cardCollapse, thingsFlip } from "@/utils/motion";
 
   export let store: StoreManager;
   // 外部刷新计数（areas/projects/tasks 变更时自增）
@@ -23,8 +24,12 @@
   function taskCount(area: Area): number {
     const projectIds = new Set(store.projects.getAreaProjects(area.id).map((p) => p.id));
     return store.tasks.getAll().filter(
-      (t) => t.status === "todo" && (t.areaId === area.id || (t.projectId && projectIds.has(t.projectId)))
+      (t) => !t.parentId && t.status === "todo" && (t.projectId ? projectIds.has(t.projectId) : t.areaId === area.id)
     ).length;
+  }
+
+  function notePreview(area: Area): string {
+    return (area.notes || "").replace(/[#>*`_\[\]\-]/g, " ").replace(/\s+/g, " ").trim();
   }
 
   function open(area: Area) {
@@ -34,10 +39,29 @@
 
 <div class="areas-ov">
   {#each areas as area (area.id)}
-    <button class="areas-ov__row" on:click={() => open(area)}>
+    {@const pCount = projectCount(area)}
+    {@const tCount = taskCount(area)}
+    {@const preview = notePreview(area)}
+    <button
+      class="areas-ov__row"
+      animate:thingsFlip={{ duration: 200 }}
+      transition:cardCollapse|local={{ duration: 170 }}
+      on:click={() => open(area)}
+    >
       <Icon name="iconThingsArea" size={18} />
-      <span class="areas-ov__name">{area.name}</span>
-      <span class="areas-ov__meta">{projectCount(area)} 项目 · {taskCount(area)} 任务</span>
+      <div class="areas-ov__main">
+        <span class="areas-ov__name">{area.name}</span>
+        {#if preview}
+          <span class="areas-ov__note">{preview}</span>
+        {/if}
+      </div>
+      <div class="areas-ov__meta">
+        {#if pCount > 0}
+          <span class="areas-ov__pill">{pCount} 项目</span>
+        {/if}
+        <span class="areas-ov__pill" class:is-active={tCount > 0}>{tCount} 待办</span>
+      </div>
+      <span class="areas-ov__chevron" aria-hidden="true">›</span>
     </button>
   {:else}
     <div class="areas-ov__empty">还没有区域——用侧边栏「区域」旁的 ＋ 创建</div>
@@ -46,39 +70,91 @@
 
 <style lang="scss">
   .areas-ov {
-    padding-top: 8px;
+    padding-top: 6px;
 
     &__row {
       display: flex;
       align-items: center;
       gap: 10px;
       width: 100%;
-      padding: 10px 12px;
+      box-sizing: border-box;
+      padding: 11px 12px;
+      margin: 1px 0;
       border: none;
-      border-radius: 8px;
+      border-radius: var(--things-radius-md);
       background: transparent;
       cursor: pointer;
       text-align: left;
+      transition: background-color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
+
+        .areas-ov__chevron {
+          opacity: 0.9;
+          transform: translateX(2px);
+        }
       }
     }
 
-    &__name {
+    &__main {
       flex: 1;
-      font-size: 14px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    &__name {
+      font-size: 14.5px;
       font-weight: 500;
-      color: var(--b3-theme-on-surface);
+      color: var(--b3-theme-on-background);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    &__note {
+      font-size: 12px;
+      color: var(--b3-theme-on-surface-light);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
     &__meta {
-      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    &__pill {
+      padding: 2px 8px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      line-height: 17px;
       color: var(--b3-theme-on-surface-light);
       white-space: nowrap;
+
+      &.is-active {
+        border-color: var(--things-accent-border);
+        background: var(--things-accent-tint);
+        color: var(--things-accent-text);
+        font-weight: 500;
+      }
+    }
+
+    &__chevron {
+      font-size: 15px;
+      line-height: 1;
+      color: var(--b3-theme-on-surface-light);
+      opacity: 0.42;
+      flex-shrink: 0;
+      transition: opacity var(--things-transition-fast), transform var(--things-transition-fast);
     }
 
     &__empty {

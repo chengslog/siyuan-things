@@ -60,17 +60,39 @@ export function applyStatePatch(base: CollectionState, patch: StatePatch, strict
   return result;
 }
 
-/** A failed local predecessor is not an external edit. Rebase subsequent field expectations only. */
+/** A failed local predecessor is not an external edit. Rebase subsequent field and deletion expectations. */
 export function rebaseFailedPatch(pending: StatePatch, failed: StatePatch, actual: CollectionState): void {
+  const revertRowFields = (target: Record<string, any> | undefined, priorFields: Record<string, Field>, live: Record<string, any> | undefined) => {
+    if (!target) return;
+    for (const [key, change] of Object.entries(priorFields)) {
+      if (equalState(field(target, key), change.after)
+        && !equalState(live ? field(live, key) : undefined, change.after)) {
+        if (change.before.present) target[key] = copyState(change.before.value);
+        else delete target[key];
+      }
+    }
+  };
   for (const [name, rows] of Object.entries(pending)) {
     const current = new Map((actual[name] || []).map(row => [row.id, row]));
     for (const row of rows) {
       const prior = failed[name]?.find(item => item.id === row.id);
-      if (!prior?.fields || !row.fields) continue;
-      for (const [key, change] of Object.entries(prior.fields)) {
-        if (row.fields[key] && equalState(row.fields[key].before, change.after)
-          && !equalState(current.has(row.id) ? field(current.get(row.id)!, key) : undefined, change.after)) {
-          row.fields[key].before = copyState(change.before);
+      if (prior?.fields) {
+        if (row.fields) {
+          for (const [key, change] of Object.entries(prior.fields)) {
+            if (row.fields[key] && equalState(row.fields[key].before, change.after)
+              && !equalState(current.has(row.id) ? field(current.get(row.id)!, key) : undefined, change.after)) {
+              row.fields[key].before = copyState(change.before);
+            }
+          }
+        } else if (row.before) {
+          revertRowFields(row.before, prior.fields, current.get(row.id));
+        }
+      }
+      if (name === 'tasks-trash.json' && row.after && Array.isArray(row.after.tasks)) {
+        const activeCurrent = new Map((actual['tasks.json'] || []).map(item => [item.id, item]));
+        for (const task of row.after.tasks) {
+          const priorTask = failed['tasks.json']?.find(item => item.id === task.id);
+          if (priorTask?.fields) revertRowFields(task, priorTask.fields, activeCurrent.get(task.id));
         }
       }
     }

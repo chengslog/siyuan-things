@@ -12,6 +12,7 @@ type ReadState = { tables: Tables; snapshot: LegacySnapshot };
 type WriteScope = Map<TableName, Set<string>>;
 export interface IncrementalWrite {
   latest: LegacySnapshot;
+  preflight?(desired: LegacySnapshot, base: LegacySnapshot): Promise<void>;
   save(desired: LegacySnapshot, base: LegacySnapshot): Promise<void>;
   readback(): Promise<LegacySnapshot>;
 }
@@ -149,12 +150,25 @@ async function flatten(snapshot: LegacySnapshot, specs: Record<TableName, TableS
 
 function ordered(rows: Iterable<Row>): Row[] { return [...rows].sort((a, b) => (a.data.sourceIndex ?? 0) - (b.data.sourceIndex ?? 0)); }
 
+function isAppendOnlyOrder(baseRows: Array<{ id: string }>, desiredRows: Array<{ id: string }>): boolean {
+  const old = new Set(baseRows.map(row => row.id));
+  const remaining = new Set(desiredRows.map(row => row.id));
+  if (!equal(baseRows.filter(row => remaining.has(row.id)).map(row => row.id),
+    desiredRows.filter(row => old.has(row.id)).map(row => row.id))) return false;
+  let appended = false;
+  for (const row of desiredRows) {
+    if (!old.has(row.id)) appended = true;
+    else if (appended) return false;
+  }
+  return true;
+}
+
 /** An AV implementation of legacy collections. The legacy shape is an in-memory compatibility boundary only. */
 export class AVRepository {
   private readonly client: SiYuanAVClient;
   private readonly binding: Binding;
   private baseline: LegacySnapshot | undefined;
-  private viewCache?: any[];
+  private viewCache?: Array<any | undefined>;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly nativeNotes: NativeNotes;
   private readonly richNotes = new RichNotes();
@@ -175,62 +189,137 @@ export class AVRepository {
     return copy(state.snapshot);
   }
 
-  /** Structural edits, V1 notes and recovery retain complete reconciliation. */
+  /** V2 incremental writes cover all collections whenever existing rows keep their array order
+   * and new rows are appended; non-append insertions, V1 notes and recovery retain full reconciliation. */
   canWriteIncrementally(base: LegacySnapshot, desired: LegacySnapshot): boolean {
-    if (!this.isRich || !this.viewCache || ['projects', 'areas', 'tags'].some(key => !equal(base[key], desired[key]))) return false;
-    for (const key of ['tasks', 'archived', 'trash'] as const) {
-      const old = new Set(base[key].map(row => row.id));
-      const remaining = new Set(desired[key].map(row => row.id));
-      if (!equal(base[key].filter(row => remaining.has(row.id)).map(row => row.id), desired[key].filter(row => old.has(row.id)).map(row => row.id))) return false;
-      let appended = false;
-      for (const row of desired[key]) {
-        if (!old.has(row.id)) appended = true;
-        else if (appended) return false;
-      }
+    if (!this.isRich || !this.viewCache) return false;
+    for (const key of ['tasks', 'archived', 'trash', 'projects', 'areas', 'tags'] as const) {
+      if (!isAppendOnlyOrder(base[key], desired[key])) return false;
+    }
+    const baseProjects = new Map(base.projects.map(project => [project.id, project]));
+    for (const project of desired.projects) {
+      const oldProject = baseProjects.get(project.id);
+      if (!oldProject) continue;
+      if (!isAppendOnlyOrder(oldProject.headings || [], project.headings || [])) return false;
     }
     return true;
   }
 
-  private async taskWriteScope(base: LegacySnapshot, desired: LegacySnapshot): Promise<WriteScope> {
+  private async writeScope(base: LegacySnapshot, desired: LegacySnapshot): Promise<WriteScope> {
     const before = await flatten(base, this.specs), after = await flatten(desired, this.specs);
     const scope: WriteScope = new Map();
+    const deleted = new Map<TableName, Set<string>>();
     const content = (row?: Row) => row ? { data: { ...row.data, sourceIndex: undefined }, unknown: row.extra.unknown } : undefined;
-    for (const table of ['tasks', 'trashBatches', 'trashItems'] as const) {
+    for (const table of TABLE_NAMES) {
       const changed = new Set([...before[table].keys(), ...after[table].keys()].filter(id => !equal(content(before[table].get(id)), content(after[table].get(id)))));
       if (changed.size) scope.set(table, changed);
+      const removed = new Set([...before[table].keys()].filter(id => !after[table].has(id)));
+      if (removed.size) deleted.set(table, removed);
+    }
+    // If a referenced row is deleted while another untouched row (e.g. an archived task or child tag)
+    // still references its ID, include that referrer so its AV relation cell is cleanly rewritten
+    // to unresolved metadata before removing the target row.
+    if (deleted.size) {
+      const mark = (table: TableName, id: string) => {
+        let ids = scope.get(table);
+        if (!ids) { ids = new Set(); scope.set(table, ids); }
+        ids.add(id);
+      };
+      for (const table of TABLE_NAMES) {
+        const relations = this.specs[table].columns.filter(column => column.relation && deleted.has(column.relation));
+        if (!relations.length) continue;
+        for (const row of after[table].values()) {
+          for (const column of relations) {
+            const removed = deleted.get(column.relation!)!;
+            const raw = row.data[column.field];
+            const refs: string[] = column.multiple ? (raw || []) : (raw ? [raw] : []);
+            const hasRemoved = refs.some(ref => removed.has(column.relation === 'headings' ? `${row.data.projectId}:${ref}` : ref));
+            if (hasRemoved) { mark(table, row.id); break; }
+          }
+        }
+      }
     }
     return scope;
   }
 
-  private async scopedViews(base: LegacySnapshot, desired: LegacySnapshot, scope?: WriteScope): Promise<any[]> {
-    scope ||= await this.taskWriteScope(base, desired);
-    const selected = new Set<TableName>(['tasks', ...scope.keys()]);
-    const before = new Map([...base.tasks, ...base.archived].map(row => [row.id, row]));
-    const after = new Map([...desired.tasks, ...desired.archived].map(row => [row.id, row]));
-    for (const id of scope.get('tasks') || []) for (const row of [before.get(id), after.get(id)]) {
-      if (!row) continue;
-      if (row.projectId) { selected.add('projects'); selected.add('areas'); }
-      if (row.areaId) selected.add('areas');
-      if (row.headingId) { selected.add('headings'); selected.add('projects'); selected.add('areas'); }
-      if (row.tags?.length) selected.add('tags');
+  private async scopedViews(base: LegacySnapshot, desired: LegacySnapshot, scope?: WriteScope): Promise<{ views: any[]; selected: Set<TableName> }> {
+    scope ||= await this.writeScope(base, desired);
+    const selected = new Set<TableName>(scope.keys());
+    if (!selected.size) selected.add('tasks');
+    if (scope.has('tasks')) {
+      const before = new Map([...base.tasks, ...base.archived].map(row => [row.id, row]));
+      const after = new Map([...desired.tasks, ...desired.archived].map(row => [row.id, row]));
+      for (const id of scope.get('tasks')!) for (const row of [before.get(id), after.get(id)]) {
+        if (!row) continue;
+        if (row.projectId) { selected.add('projects'); selected.add('areas'); }
+        if (row.areaId) selected.add('areas');
+        if (row.headingId) { selected.add('headings'); selected.add('projects'); selected.add('areas'); }
+        if (row.tags?.length) selected.add('tags');
+      }
     }
-    return Promise.all(TABLE_NAMES.map((table, index) => selected.has(table)
+    if (scope.has('projects')) {
+      const before = new Map(base.projects.map(row => [row.id, row]));
+      const after = new Map(desired.projects.map(row => [row.id, row]));
+      for (const id of scope.get('projects')!) {
+        const oldRow = before.get(id), newRow = after.get(id);
+        if (oldRow?.areaId || newRow?.areaId) selected.add('areas');
+        if (oldRow && !newRow) { selected.add('tasks'); selected.add('headings'); }
+      }
+    }
+    if (scope.has('areas')) {
+      const before = new Map(base.areas.map(row => [row.id, row]));
+      const after = new Map(desired.areas.map(row => [row.id, row]));
+      for (const id of scope.get('areas')!) {
+        if (before.has(id) && !after.has(id)) { selected.add('projects'); selected.add('tasks'); }
+      }
+    }
+    if (scope.has('tags')) {
+      const before = new Map(base.tags.map(row => [row.id, row]));
+      const after = new Map(desired.tags.map(row => [row.id, row]));
+      for (const id of scope.get('tags')!) {
+        if (before.has(id) && !after.has(id)) selected.add('tasks');
+      }
+    }
+    if (scope.has('headings')) {
+      selected.add('projects');
+      const beforeProjects = new Map(base.projects.map(row => [row.id, row]));
+      const afterProjects = new Map(desired.projects.map(row => [row.id, row]));
+      const beforeHeadingProject = new Map<string, string>();
+      const afterHeadingProject = new Map<string, string>();
+      for (const project of base.projects) for (const heading of project.headings || []) beforeHeadingProject.set(`${project.id}:${heading.id}`, project.id);
+      for (const project of desired.projects) for (const heading of project.headings || []) afterHeadingProject.set(`${project.id}:${heading.id}`, project.id);
+      for (const id of scope.get('headings')!) {
+        const projectId = beforeHeadingProject.get(id) ?? afterHeadingProject.get(id);
+        if (projectId && (beforeProjects.get(projectId)?.areaId || afterProjects.get(projectId)?.areaId)) selected.add('areas');
+        if (beforeHeadingProject.has(id) && !afterHeadingProject.has(id)) selected.add('tasks');
+      }
+    }
+    if (scope.has('trashItems')) selected.add('trashBatches');
+    if (scope.has('trashBatches')) selected.add('trashItems');
+    const views = await Promise.all(TABLE_NAMES.map((table, index) => (selected.has(table) || !this.viewCache?.[index])
       ? this.client.getAV(this.binding.tables[table].avId) : this.viewCache![index]));
+    return { views, selected };
   }
 
   async prepareIncrementalWrite(base: LegacySnapshot, desired: LegacySnapshot): Promise<IncrementalWrite> {
     let incremental = this.canWriteIncrementally(base, desired);
+    let freshViews: Map<TableName, any> | undefined;
     const read = async (before: LegacySnapshot, after: LegacySnapshot): Promise<LegacySnapshot> => {
-      if (!incremental) return this.load();
+      if (!incremental || !this.viewCache) {
+        freshViews = undefined;
+        return this.load();
+      }
       try {
-        const views = await this.scopedViews(before, after), state = await this.readState(false, views);
+        const { views, selected } = await this.scopedViews(before, after), state = await this.readState(false, views);
         this.validate(state.snapshot);
         this.viewCache = views;
         this.baseline = copy(state.snapshot);
+        freshViews = new Map([...selected].map(table => [table, views[TABLE_NAMES.indexOf(table)]]));
         return copy(state.snapshot);
       } catch {
         // Unknown native rows/relationships or incomplete state require complete reconciliation.
         incremental = false;
+        freshViews = undefined;
         return this.load();
       }
     };
@@ -238,6 +327,7 @@ export class AVRepository {
     let savedBase = base, savedDesired = desired;
     return {
       latest,
+      preflight: (next, previous) => this.preflightSnapshot(next, previous, freshViews),
       save: async (next, previous) => {
         savedBase = previous; savedDesired = next;
         incremental &&= this.canWriteIncrementally(previous, next);
@@ -253,6 +343,7 @@ export class AVRepository {
     const source = copy(snapshot);
     this.validate(source);
     return this.enqueue(async () => {
+      this.viewCache = undefined;
       const desired = await flatten(source, this.specs);
       await this.recoverIdentities(desired);
       const current = await this.readState(true);
@@ -277,7 +368,7 @@ export class AVRepository {
 
   /** Read-only admission check before a coordinator persists its write intent. In particular,
    * unsupported native note structures must be rejected without putting ordinary editing into recovery. */
-  async preflightSnapshot(desired: LegacySnapshot, base?: LegacySnapshot): Promise<void> {
+  async preflightSnapshot(desired: LegacySnapshot, base?: LegacySnapshot, freshViews?: ReadonlyMap<TableName, any>): Promise<void> {
     const baseline = base || this.baseline;
     if (!baseline) throw new Error('Things 保存前必须先加载数据库');
     this.validate(baseline); this.validate(desired);
@@ -287,9 +378,10 @@ export class AVRepository {
         if (!NOTE_TABLES.has(table)) continue;
         const changed = [...wanted[table].values()].filter(row => before[table].has(row.id)
           ? !equal(before[table].get(row.id)!.notes, row.notes) : !!(row.notes ?? ''));
-        for (const row of changed) this.richNotes.validate(row.notes ?? '');
         if (!changed.length) continue;
-        const binding = this.binding.tables[table], av = await this.client.getAV(binding.avId);
+        // Validate brand-new notes immediately before any network calls.
+        for (const row of changed) if (!before[table].has(row.id)) this.richNotes.validate(row.notes ?? '');
+        const binding = this.binding.tables[table], av = freshViews?.get(table) || await this.client.getAV(binding.avId);
         const entries = new Map<string, any>(av.keyValues.map((entry: any) => [entry.key.id, entry]));
         for (const field of ['id', 'notes', 'extra', 'notesAssets']) if (entries.get(binding.keys[field])?.key?.type !== (field === 'notesAssets' ? 'mAsset' : 'text')) throw new Error(`Things 数据库备注列被删除或改变：${table}.${field}`);
         for (const row of changed) {
@@ -302,6 +394,8 @@ export class AVRepository {
           const actual = this.richNotes.read(cell('notes'), cell('notesAssets'), extra.richNotes);
           if (actual !== (previous.notes ?? '') && actual !== (row.notes ?? '')) throw new AVConflictError(table, 'notes');
           if (table === 'trashItems' && actual !== (row.notes ?? '')) throw new AVConflictError(table, 'notes-snapshot');
+          // Only validate notes that this save is actually changing away from the live native value.
+          if (actual !== (row.notes ?? '')) this.richNotes.validate(row.notes ?? '');
         }
       }
       return;
@@ -444,67 +538,140 @@ export class AVRepository {
     this.validate(desired);
     const baseTables = await flatten(baseline, this.specs);
     const wantedTables = await flatten(desired, this.specs);
-    const scope = incremental ? await this.taskWriteScope(baseline, desired) : undefined;
-    const inputViews = incremental ? await this.scopedViews(baseline, desired, scope) : undefined;
-    const recovered = await this.recoverIdentities(wantedTables, inputViews, scope);
-    // A user may add a detached native row after the Store's last read. Reconcile it here too:
-    // recovery runs before load(), so deferring adoption to load would deadlock a saved intent.
-    const views = await this.adoptNativeRows(recovered);
-    const latest = await this.readState(true, views);
-    const latestTables = await flatten(latest.snapshot, this.specs);
-    for (const table of TABLE_NAMES) for (const row of latest.tables[table].values()) {
-      if (!row.presence.length && (!wantedTables[table].has(row.id) || row.itemId !== await stableId(this.binding.docId, `${table}:${row.id}`))) {
-        throw new AVConflictError(table, 'unowned-incomplete-row');
+    let scope = incremental ? await this.writeScope(baseline, desired) : undefined;
+    let views: any[];
+    let latest: ReadState;
+    if (incremental) {
+      const { views: inputViews } = await this.scopedViews(baseline, desired, scope);
+      try {
+        const recovered = await this.recoverIdentities(wantedTables, inputViews, scope);
+        // A user may add a detached native row after the Store's last read. Reconcile it here too:
+        // recovery runs before load(), so deferring adoption to load would deadlock a saved intent.
+        views = await this.adoptNativeRows(recovered);
+        latest = await this.readState(true, views);
+      } catch (error) {
+        // A stale untouched cached table may reference a row deleted concurrently in a freshly read table.
+        // Fall back to a complete 7-table read before deciding whether a genuine error exists.
+        if (error instanceof AVConflictError) throw error;
+        scope = undefined;
+        this.viewCache = undefined;
+        const recovered = await this.recoverIdentities(wantedTables);
+        views = await this.adoptNativeRows(recovered);
+        latest = await this.readState(true, views);
+      }
+    } else {
+      const recovered = await this.recoverIdentities(wantedTables);
+      views = await this.adoptNativeRows(recovered);
+      latest = await this.readState(true, views);
+    }
+    const withoutOrder = (data: Data) => {
+      const next = { ...data };
+      delete next.sourceIndex;
+      return next;
+    };
+    const mergeOnto = async (currentLatest: ReadState): Promise<Tables> => {
+      const mergedTables = await flatten(currentLatest.snapshot, this.specs);
+      for (const table of TABLE_NAMES) for (const row of currentLatest.tables[table].values()) {
+        if (!row.presence.length && (!wantedTables[table].has(row.id) || row.itemId !== await stableId(this.binding.docId, `${table}:${row.id}`))) {
+          throw new AVConflictError(table, 'unowned-incomplete-row');
+        }
+      }
+      await this.assertCompletedImports(wantedTables, currentLatest.tables, (table, id) => !baseTables[table].has(id));
+      // A previously restored frozen batch is audit history, never an empty slot to reuse.
+      for (const id of wantedTables.trashBatches.keys()) {
+        if (!baseTables.trashBatches.has(id) && currentLatest.tables.trashBatches.get(id)?.data.state === 'restored') {
+          throw new AVConflictError('trashBatches', 'restored-identity');
+        }
+      }
+      for (const table of TABLE_NAMES) {
+        const base = baseTables[table], wanted = wantedTables[table], merged = mergedTables[table];
+        for (const [id, oldRow] of base) {
+          const newRow = wanted.get(id), current = merged.get(id);
+          if (!newRow) {
+            if (current && !equal(withoutOrder(current.data), withoutOrder(oldRow.data))) throw new AVConflictError(table, 'delete');
+            merged.delete(id); continue;
+          }
+          if (!current) {
+            if (!equal(withoutOrder(newRow.data), withoutOrder(oldRow.data))) throw new AVConflictError(table, 'removed-row');
+            continue; // An externally deleted, untouched record must not be resurrected.
+          }
+          const fields = new Set([...Object.keys(oldRow.data), ...Object.keys(newRow.data)]);
+          for (const field of fields) {
+            if (equal(oldRow.data[field], newRow.data[field])) continue;
+            // Derived array positions shift naturally when siblings are deleted concurrently.
+            if (field !== 'sourceIndex' && !equal(current.data[field], oldRow.data[field]) && !equal(current.data[field], newRow.data[field])) throw new AVConflictError(table, field);
+            if (own(newRow.data, field)) current.data[field] = copy(newRow.data[field]); else delete current.data[field];
+          }
+          // Metadata follows the merged record instead of blindly restoring a stale presence array.
+          current.presence = [...new Set([...current.presence, ...newRow.presence])]
+            .filter((field) => own(current.data, field) || (table === 'projects' && field === 'headings'));
+          current.notes = NOTE_TABLES.has(table) ? current.data.notes : undefined;
+          // Extensions may happen to use an internal column name, e.g. sourceIndex. Keep their
+          // original JSON value separate from the native ordering/ownership columns.
+          const oldUnknown = oldRow.extra.unknown || {}, newUnknown = newRow.extra.unknown || {};
+          current.extra.unknown ||= {};
+          for (const field of new Set([...Object.keys(oldUnknown), ...Object.keys(newUnknown)])) {
+            if (equal(oldUnknown[field], newUnknown[field])) continue;
+            if (!equal(current.extra.unknown[field], oldUnknown[field]) && !equal(current.extra.unknown[field], newUnknown[field])) throw new AVConflictError(table, field);
+            if (own(newUnknown, field)) current.extra.unknown[field] = copy(newUnknown[field]); else delete current.extra.unknown[field];
+          }
+        }
+        for (const [id, row] of wanted) if (!base.has(id)) {
+          // Completed retry rows were compared against the raw native cells above. Reconstructing
+          // their relationships while another target row is incomplete can temporarily lose fields.
+          merged.set(id, row);
+        }
+      }
+      return mergedTables;
+    };
+
+    let latestTables = await mergeOnto(latest);
+    // If an incremental delete encounters a concurrent/late referrer row in latestTables that was
+    // not part of the pre-computed scope, fall back to a complete 7-table read and reconciliation so
+    // no AV relation cell is ever left pointing at a removed target row.
+    if (scope) {
+      const actuallyDeleted = new Map<TableName, Set<string>>();
+      for (const table of TABLE_NAMES) {
+        const removed = new Set([...latest.tables[table].keys()].filter(id => !latestTables[table].has(id)));
+        if (removed.size) actuallyDeleted.set(table, removed);
+      }
+      let hasUnscopedReferrer = false;
+      if (actuallyDeleted.size) {
+        outer: for (const table of TABLE_NAMES) {
+          const relations = this.specs[table].columns.filter(column => column.relation && actuallyDeleted.has(column.relation));
+          if (!relations.length) continue;
+          for (const row of latestTables[table].values()) {
+            if (scope.get(table)?.has(row.id)) continue;
+            for (const column of relations) {
+              const removed = actuallyDeleted.get(column.relation!)!;
+              const raw = row.data[column.field];
+              const refs: string[] = column.multiple ? (raw || []) : (raw ? [raw] : []);
+              if (refs.some(ref => removed.has(column.relation === 'headings' ? `${row.data.projectId}:${ref}` : ref))) {
+                hasUnscopedReferrer = true;
+                break outer;
+              }
+            }
+          }
+        }
+      }
+      if (hasUnscopedReferrer) {
+        scope = undefined;
+        this.viewCache = undefined;
+        const recovered = await this.recoverIdentities(wantedTables);
+        views = await this.adoptNativeRows(recovered);
+        latest = await this.readState(true, views);
+        latestTables = await mergeOnto(latest);
       }
     }
-    await this.assertCompletedImports(wantedTables, latest.tables, (table, id) => !baseTables[table].has(id));
-    // A previously restored frozen batch is audit history, never an empty slot to reuse.
-    for (const id of wantedTables.trashBatches.keys()) {
-      if (!baseTables.trashBatches.has(id) && latest.tables.trashBatches.get(id)?.data.state === 'restored') {
-        throw new AVConflictError('trashBatches', 'restored-identity');
-      }
-    }
-    for (const table of TABLE_NAMES) {
-      const base = baseTables[table], wanted = wantedTables[table], merged = latestTables[table];
-      for (const [id, oldRow] of base) {
-        const newRow = wanted.get(id), current = merged.get(id);
-        if (!newRow) {
-          if (current && !equal(current.data, oldRow.data)) throw new AVConflictError(table, 'delete');
-          merged.delete(id); continue;
-        }
-        if (!current) {
-          if (!equal(newRow.data, oldRow.data)) throw new AVConflictError(table, 'removed-row');
-          continue; // An externally deleted, untouched record must not be resurrected.
-        }
-        const fields = new Set([...Object.keys(oldRow.data), ...Object.keys(newRow.data)]);
-        for (const field of fields) {
-          if (equal(oldRow.data[field], newRow.data[field])) continue;
-          if (!equal(current.data[field], oldRow.data[field]) && !equal(current.data[field], newRow.data[field])) throw new AVConflictError(table, field);
-          if (own(newRow.data, field)) current.data[field] = copy(newRow.data[field]); else delete current.data[field];
-        }
-        // Metadata follows the merged record instead of blindly restoring a stale presence array.
-        current.presence = [...new Set([...current.presence, ...newRow.presence])]
-          .filter((field) => own(current.data, field) || (table === 'projects' && field === 'headings'));
-        current.notes = NOTE_TABLES.has(table) ? current.data.notes : undefined;
-        // Extensions may happen to use an internal column name, e.g. sourceIndex. Keep their
-        // original JSON value separate from the native ordering/ownership columns.
-        const oldUnknown = oldRow.extra.unknown || {}, newUnknown = newRow.extra.unknown || {};
-        current.extra.unknown ||= {};
-        for (const field of new Set([...Object.keys(oldUnknown), ...Object.keys(newUnknown)])) {
-          if (equal(oldUnknown[field], newUnknown[field])) continue;
-          if (!equal(current.extra.unknown[field], oldUnknown[field]) && !equal(current.extra.unknown[field], newUnknown[field])) throw new AVConflictError(table, field);
-          if (own(newUnknown, field)) current.extra.unknown[field] = copy(newUnknown[field]); else delete current.extra.unknown[field];
-        }
-      }
-      for (const [id, row] of wanted) if (!base.has(id)) {
-        // Completed retry rows were compared against the raw native cells above. Reconstructing
-        // their relationships while another target row is incomplete can temporarily lose fields.
-        merged.set(id, row);
-      }
-    }
+
     // Validate the actual three-way result, not only the caller's stale snapshot.
     const mergedSnapshot = this.snapshotFromTables(latestTables);
     this.validate(mergedSnapshot);
+    // Invalidate cached views for any table about to be mutated so skipped/failed readbacks never serve stale AVs.
+    if (!scope) this.viewCache = undefined;
+    else if (this.viewCache) {
+      for (const table of scope.keys()) this.viewCache[TABLE_NAMES.indexOf(table)] = undefined;
+    }
     await this.writeTables(latestTables, latest.tables, true, scope);
     // The caller's Map may still contain values from its base. Keep that exact base for the next patch;
     // refresh/load is what adopts unrelated edits made in the native database.
@@ -834,6 +1001,7 @@ export class AVRepository {
     const wanted = await flatten(snapshot, this.specs);
     for (const table of NOTE_TABLES) for (const row of wanted[table].values()) this.richNotes.validate(row.notes ?? '');
     return this.enqueue(async () => {
+      this.viewCache = undefined;
       const current = await this.readState(true);
       for (const table of NOTE_TABLES) for (const row of wanted[table].values()) {
         const old = current.tables[table].get(row.id);

@@ -1,6 +1,6 @@
 import type { Plugin } from 'siyuan';
 import type { StoreEvent } from '@/types';
-import { saveFiles } from '../storage/bridge.ts';
+import { STORAGE_BRIDGE, saveFiles } from '../storage/bridge.ts';
 import { applyStatePatch, copyState, dependsOnFailedCreation, diffState, rebaseCanonicalPatches, rebaseFailedPatch, type CollectionState, type StatePatch } from './optimisticState.ts';
 
 type Listener = (event: StoreEvent) => void;
@@ -68,7 +68,7 @@ export abstract class BaseStore<T extends { id: string }> {
     return result;
   }
 
-  private publishPending(freshReadback?: CollectionState): void {
+  private publishPending(freshReadback?: CollectionState, emitChange = true): boolean {
     let state = this.committed!;
     for (const pending of this.pending) if (!this.invalidated.has(pending)) state = applyStatePatch(state, pending, false);
     const previous = this.visible;
@@ -82,7 +82,8 @@ export abstract class BaseStore<T extends { id: string }> {
       this.visible = state;
       this.publishCollections(copyState(state));
     }
-    if (changed) this.emit({ type: 'change', ids: [] });
+    if (changed && emitChange) this.emit({ type: 'change', ids: [] });
+    return changed;
   }
 
   protected readCollection(data: unknown, fileName: string): Map<string, T> {
@@ -119,7 +120,7 @@ export abstract class BaseStore<T extends { id: string }> {
     await this.persistPatch(previous, next, patch);
   }
 
-  private async persist(explicit?: Array<{ id: string; fields: string[] }>): Promise<CollectionState> {
+  private buildPatch(explicit?: Array<{ id: string; fields: string[] }>): { previous: CollectionState; next: CollectionState; patch: StatePatch } {
     const next = this.captureCollections();
     const previous = this.visible || Object.fromEntries(this.collectionFiles().map(name => [name, []]));
     const patch = diffState(previous, next);
@@ -139,7 +140,126 @@ export abstract class BaseStore<T extends { id: string }> {
         row.fields[key] ||= { before: value(before), after: value(after) };
       }
     }
+    return { previous, next, patch };
+  }
+
+  private async persist(explicit?: Array<{ id: string; fields: string[] }>): Promise<CollectionState> {
+    const { previous, next, patch } = this.buildPatch(explicit);
     return this.persistPatch(previous, next, patch);
+  }
+
+  /**
+   * 原子多 Store 乐观事务：同帧同步提交多个 Store 的内存变更并立即广播，
+   * 在各参与 Store 的写队列交汇后合并为单次 saveFiles() 落盘，失败时统一回滚。
+   */
+  static runTransaction(
+    plugin: Plugin,
+    entries: Array<{ store: BaseStore<any>; mutate: () => void; explicit?: Array<{ id: string; fields: string[] }> }>,
+  ): Promise<void> {
+    type Staged = {
+      store: BaseStore<any>;
+      previous: CollectionState;
+      next: CollectionState;
+      patch: StatePatch;
+      readback?: CollectionState;
+    };
+    const active: Staged[] = [];
+    const seenStores = new Set<BaseStore<any>>();
+    for (const entry of entries) {
+      if (seenStores.has(entry.store)) throw new Error('Duplicate store in atomic transaction');
+      seenStores.add(entry.store);
+      entry.mutate();
+      const { previous, next, patch } = entry.store.buildPatch(entry.explicit);
+      if (Object.keys(patch).length) {
+        active.push({ store: entry.store, previous, next, patch });
+      }
+    }
+    if (!active.length) return Promise.resolve();
+    if (active.length === 1) {
+      const only = active[0];
+      return only.store.persistPatch(only.previous, only.next, only.patch).then(() => {});
+    }
+
+    // Stage optimistic state synchronously before linking queues and notifying subscribers.
+    for (const item of active) {
+      item.store.pending.push(item.patch);
+      item.store.visible = item.next;
+    }
+
+    // Link all participating store queues via a strict DAG barrier (deadlock-free).
+    const prior = active.map(item => item.store.operations.catch(() => {}));
+    const run = Promise.all(prior).then(async () => {
+      let writtenAll = false;
+      const prepared: Array<{ item: Staged; desired: CollectionState }> = [];
+      try {
+        const hasBridge = !!(plugin as any)[STORAGE_BRIDGE];
+        await Promise.all(active.map(async item => {
+          if (!item.store.committed || hasBridge) {
+            item.store.committed = await item.store.readCollections();
+          }
+        }));
+        const mergedFiles: Record<string, any[]> = {};
+        for (const item of active) {
+          if (item.store.invalidated.has(item.patch)) {
+            throw new Error('这条记录的创建未成功，关联操作已取消；未覆盖后续编辑。');
+          }
+          const desired = applyStatePatch(item.store.committed!, item.patch, true);
+          item.store.validateCollections(desired);
+          prepared.push({ item, desired });
+          for (const name of Object.keys(item.patch)) {
+            mergedFiles[name] = desired[name];
+          }
+        }
+        await saveFiles(plugin, mergedFiles);
+        writtenAll = true;
+        await Promise.all(prepared.map(async ({ item, desired }) => {
+          const readback = await item.store.readCollections();
+          item.store.committed = readback;
+          rebaseCanonicalPatches(item.store.pending.filter(p => p !== item.patch), desired, readback, item.patch);
+          item.readback = readback;
+        }));
+      } catch (error) {
+        await Promise.all(active.map(async item => {
+          const desired = prepared.find(entry => entry.item === item)?.desired;
+          try { item.store.committed = await item.store.readCollections(); }
+          catch { item.store.committed = (writtenAll ? desired : undefined) || item.store.committed || item.previous; }
+          for (const pending of item.store.pending) if (pending !== item.patch) {
+            if (dependsOnFailedCreation(pending, item.patch, item.store.committed!)) item.store.invalidated.add(pending);
+            rebaseFailedPatch(pending, item.patch, item.store.committed!);
+          }
+        }));
+        throw error;
+      } finally {
+        // Clear pending and publish ALL stores before emitting change notifications so
+        // cross-store subscribers never observe torn rollback state or stale hasPendingWrites.
+        const changedStores: BaseStore<any>[] = [];
+        for (const item of active) {
+          item.store.pending = item.store.pending.filter(p => p !== item.patch);
+          if (item.store.publishPending(item.readback, false)) {
+            changedStores.push(item.store);
+          }
+        }
+        for (const store of changedStores) {
+          store.emit({ type: 'change', ids: [] });
+        }
+      }
+    });
+    const tail = run.catch(() => {});
+    for (const item of active) item.store.operations = tail;
+    for (const item of active) {
+      item.store.emit({ type: 'change', ids: Object.values(item.patch).flatMap(rows => rows.map(row => row.id)) });
+    }
+    return run;
+  }
+
+  /** 仅从内存移除一条记录（供多 Store 原子事务内部调用，不单独落盘）。 */
+  deleteLocally(id: string): void {
+    this.items.delete(id);
+  }
+
+  /** 仅从内存清空集合（供多 Store 原子事务内部调用，不单独落盘）。 */
+  clearLocally(): void {
+    this.items.clear();
   }
 
   private persistPatch(previous: CollectionState, next: CollectionState, patch: StatePatch): Promise<CollectionState> {

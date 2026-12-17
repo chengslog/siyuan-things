@@ -98,9 +98,11 @@ export class StorageCoordinator {
   }
 
   private async initialize(): Promise<void> {
-    const source = await this.host.loadData(SOURCE_FILE);
+    const [source, pending] = await Promise.all([
+      this.host.loadData(SOURCE_FILE),
+      this.host.loadData(WRITE_INTENT_FILE),
+    ]);
     if (present(source)) this.observedDatabaseSource = true;
-    const pending = await this.host.loadData(WRITE_INTENT_FILE);
     // Retry like a new read, without retaining a partially initialized repository.
     this.repository = undefined;
     this.snapshot = undefined;
@@ -114,9 +116,13 @@ export class StorageCoordinator {
       // An active binding must never be replaced by a freshly provisioned empty database.
       await this.checkVersion();
       this.binding = source.binding;
-      await this.verifyLocation(true, true);
+      const hasPending = present(pending);
+      // When no recovery intent exists, repository.load() inside recoverOrLoad() reads and validates
+      // all 7 AV schemas immediately, avoiding a duplicate 7-table getAV pass before load.
+      const marked = await this.verifyLocation(hasPending, false, true);
       this.repository = this.makeRepository(this.binding!);
       this.snapshot = await this.withWriteLock(() => this.recoverOrLoad());
+      if (!marked) await this.markLocation();
       this.docId = source.binding.docId;
       this.mode = 'database';
       if (this.notesInDatabase) {
@@ -127,23 +133,31 @@ export class StorageCoordinator {
     }
     if (this.observedDatabaseSource) throw new Error('原数据库的数据源绑定暂不可读取，请恢复绑定后重试；不会创建替代数据库。');
     if (present(pending) && !pending.binding) throw new Error('存在未完成保存但缺少原绑定，不能创建空数据库');
-    const savedBinding = await this.host.loadData(STORAGE_BINDING_FILE);
-    const bootstrap = await this.host.loadData(STORAGE_BOOTSTRAP_FILE);
+    const [savedBinding, bootstrap] = await Promise.all([
+      this.host.loadData(STORAGE_BINDING_FILE),
+      this.host.loadData(STORAGE_BOOTSTRAP_FILE),
+    ]);
     const recovered = savedBinding || pending?.binding || (!bootstrap
       ? await (this.options.discover || discoverDatabase)(this.host, this.client, { choose: this.options.choose }) : undefined);
     if (recovered) {
       await this.checkVersion();
       this.binding = recovered;
-      await this.verifyLocation(true, true);
+      const hasPending = present(pending);
+      const marked = await this.verifyLocation(hasPending, false, true);
       const repo = this.makeRepository(recovered);
-      if (present(pending)) {
+      if (hasPending) {
         if (!sameDatabase(pending.binding, recovered)) throw new Error('未完成保存与恢复的数据中心不一致');
         await this.host.saveData(SOURCE_FILE, { schemaVersion: 1, mode: 'database', binding: recovered });
         this.repository = repo;
         this.snapshot = await this.withWriteLock(() => this.recoverOrLoad());
+        if (!marked) await this.markLocation();
         this.docId = recovered.docId; this.mode = 'database';
         if (this.notesInDatabase) await this.ensureViews();
-      } else await this.activate(recovered, repo, await repo.load());
+      } else {
+        const snapshot = await repo.load();
+        if (!marked) await this.markLocation();
+        await this.activate(recovered, repo, snapshot);
+      }
       return;
     }
     this.snapshot = await readLegacy(this.host);
@@ -164,13 +178,19 @@ export class StorageCoordinator {
     return this.options.repository?.(binding) || new AVRepository(this.client, binding);
   }
 
-  private async verifyLocation(checkSchema = true, mark = false): Promise<void> {
+  private async markLocation(): Promise<void> {
+    await (this.options.mark || markDatabase)(this.client, this.binding!);
+    await (this.options.repairLocation || repairStoredLocation)(this.host, this.binding!);
+  }
+
+  private async verifyLocation(checkSchema = true, mark = false, flushIndex = true): Promise<boolean> {
     const before = this.binding!.notebookId;
-    await (this.options.verify || verifyDatabaseBinding)(this.client, this.binding!, checkSchema);
+    await (this.options.verify || verifyDatabaseBinding)(this.client, this.binding!, checkSchema, flushIndex);
     if (mark || before !== this.binding!.notebookId) {
-      await (this.options.mark || markDatabase)(this.client, this.binding!);
-      await (this.options.repairLocation || repairStoredLocation)(this.host, this.binding!);
+      await this.markLocation();
+      return true;
     }
+    return false;
   }
 
   private async activate(binding: any, repository: Repository, snapshot: LegacySnapshot): Promise<void> {
@@ -263,27 +283,32 @@ export class StorageCoordinator {
     }
   }
 
-  private async persistObservation(value: TaskObservation): Promise<void> {
+  private async persistObservation(value: TaskObservation, knownSavedJSON?: string): Promise<void> {
     validateObservation(value, value.docId);
-    if (stableJSON(await this.host.loadData(OBSERVATION_FILE)) === stableJSON(value)) return;
+    const nextJSON = stableJSON(value);
+    if (knownSavedJSON !== undefined) {
+      if (knownSavedJSON === nextJSON) return;
+    } else if (stableJSON(await this.host.loadData(OBSERVATION_FILE)) === nextJSON) {
+      return;
+    }
     await this.host.saveData(OBSERVATION_FILE, clone(value));
-    if (stableJSON(await this.host.loadData(OBSERVATION_FILE)) !== stableJSON(value)) {
+    if (stableJSON(await this.host.loadData(OBSERVATION_FILE)) !== nextJSON) {
       throw new Error('Things 状态观察基线保存后校验失败，已保留未完成操作。');
     }
   }
 
-  private async observationFor(snapshot: LegacySnapshot): Promise<TaskObservation> {
-    const saved = await this.host.loadData(OBSERVATION_FILE);
+  private async observationFor(snapshot: LegacySnapshot, preloaded?: { value: unknown }): Promise<{ observation: TaskObservation; savedJSON: string }> {
+    const saved = preloaded ? preloaded.value : await this.host.loadData(OBSERVATION_FILE);
     if (present(saved)) {
       validateObservation(saved, this.binding!.docId);
-      return saved;
+      return { observation: saved as TaskObservation, savedJSON: stableJSON(saved) };
     }
     const seeded = seedTaskObservation(snapshot, this.binding!.docId);
     await this.persistObservation(seeded);
-    return seeded;
+    return { observation: seeded, savedJSON: stableJSON(seeded) };
   }
 
-  private async commitIntent(intent: WriteIntent, recovering = false, incremental?: IncrementalWrite): Promise<LegacySnapshot> {
+  private async commitIntent(intent: WriteIntent, recovering = false, incremental?: IncrementalWrite, knownObservationJSON?: string): Promise<LegacySnapshot> {
     if (intent.observation) validateObservation(intent.observation, this.binding!.docId);
     let recoveryMayBeNeeded = recovering;
     try {
@@ -291,7 +316,8 @@ export class StorageCoordinator {
       else {
         // Unsupported notes and known conflicts are ordinary rejected drafts. Check them before
         // creating a recovery obligation that would otherwise keep replaying an impossible edit.
-        await this.repository!.preflightSnapshot(intent.desired, intent.base);
+        if (incremental?.preflight) await incremental.preflight(intent.desired, intent.base);
+        else await this.repository!.preflightSnapshot(intent.desired, intent.base);
         recoveryMayBeNeeded = true;
         await this.persistIntent(intent);
         if (incremental) await incremental.save(intent.desired, intent.base);
@@ -299,7 +325,7 @@ export class StorageCoordinator {
       }
       const saved = incremental ? await incremental.readback() : await this.repository!.load();
       // Acknowledge only the planned state. Concurrent native changes in readback still need processing.
-      if (intent.observation) await this.persistObservation(intent.observation);
+      if (intent.observation) await this.persistObservation(intent.observation, knownObservationJSON);
       await this.persistIntent(null);
       return saved;
     } catch (error) {
@@ -310,20 +336,26 @@ export class StorageCoordinator {
   }
 
   private async reconcileTransitions(snapshot: LegacySnapshot): Promise<LegacySnapshot> {
-    const observation = await this.observationFor(snapshot);
+    const { observation, savedJSON } = await this.observationFor(snapshot);
     const now = this.options.now?.() ?? Date.now();
     const planned = await planTaskTransitions(snapshot, observation, now);
     if (!planned.changed) {
-      await this.persistObservation(planned.observation);
+      await this.persistObservation(planned.observation, savedJSON);
       return snapshot;
     }
     return this.commitIntent({ schemaVersion: 1, binding: this.binding!, base: snapshot,
-      desired: planned.snapshot, observation: planned.observation, createdAt: now });
+      desired: planned.snapshot, observation: planned.observation, createdAt: now }, false, undefined, savedJSON);
   }
 
   private async recoverOrLoad(): Promise<LegacySnapshot> {
-    await this.assertCurrentSource();
-    const intent = await this.host.loadData(WRITE_INTENT_FILE);
+    const [source, intent, pendingUpgrade] = await Promise.all([
+      this.host.loadData(SOURCE_FILE),
+      this.host.loadData(WRITE_INTENT_FILE),
+      this.binding?.schemaVersion === 1 ? this.host.loadData(NOTES_UPGRADE_FILE) : Promise.resolve(undefined),
+    ]);
+    if (source?.mode !== 'database' || !sameDatabase(source.binding, this.binding!)) {
+      throw new Error('Things 数据源已在其他窗口升级或改变，请重新加载后再编辑。');
+    }
     let snapshot: LegacySnapshot;
     if (present(intent)) {
       if (intent.schemaVersion !== 1 || !sameDatabase(intent.binding, this.binding!)
@@ -335,14 +367,22 @@ export class StorageCoordinator {
     } else snapshot = await this.repository!.load();
     // An interrupted note upgrade freezes its original snapshot. Do not replay completion effects
     // against the old representation until the explicit upgrade has resumed and switched sources.
-    if (this.binding?.schemaVersion === 1 && present(await this.host.loadData(NOTES_UPGRADE_FILE))) return snapshot;
+    if (this.binding?.schemaVersion === 1 && present(pendingUpgrade)) return snapshot;
     return this.reconcileTransitions(snapshot);
   }
 
   async refresh(): Promise<void> {
+    if (this.migrating) return;
     // Sync may deliver a native source after an earlier legacy-mode startup.
     // Rediscover only on refresh; ordinary task writes never scan the workspace.
-    if (this.mode === 'legacy') this.ready = undefined;
+    if (this.mode === 'legacy') {
+      await this.enqueue(async () => {
+        if (this.migrating) return;
+        this.ready = undefined;
+        await this.start();
+      });
+      return;
+    }
     const initializesSource = !this.ready;
     await this.start();
     // Initialization already validates and loads a complete snapshot. Repeating
@@ -350,9 +390,16 @@ export class StorageCoordinator {
     if (initializesSource) return;
     if (this.migrating) return;
     await this.enqueue(async () => {
+      if (this.migrating) return;
       if (this.repository) {
-        await this.verifyLocation(true, true);
-        this.snapshot = await this.withWriteLock(() => this.recoverOrLoad());
+        this.snapshot = await this.withWriteLock(async () => {
+          const hasPending = present(await this.host.loadData(WRITE_INTENT_FILE));
+          // Ordinary refresh verifies block ownership lazily (no global flushTransaction, no redundant
+          // markDatabase write, and no duplicate 7-table getAV pass because recoverOrLoad() immediately
+          // loads and validates all 7 tables). Pending recovery retains full pre-check + index flush.
+          await this.verifyLocation(hasPending, false, hasPending);
+          return this.recoverOrLoad();
+        });
         this.failed = undefined;
       } else this.snapshot = await readLegacy(this.host);
     });
@@ -404,27 +451,44 @@ export class StorageCoordinator {
         if (auditLegacy(next).errors.length) throw new Error('待保存的 Things 数据未通过校验，数据库未修改。');
         try {
           await this.withWriteLock(async () => {
-            if (present(await this.host.loadData(WRITE_INTENT_FILE))) {
+            const [pendingIntent, source, savedObservation, pendingUpgrade] = await Promise.all([
+              this.host.loadData(WRITE_INTENT_FILE),
+              this.host.loadData(SOURCE_FILE),
+              this.host.loadData(OBSERVATION_FILE),
+              this.binding?.schemaVersion === 1 ? this.host.loadData(NOTES_UPGRADE_FILE) : Promise.resolve(undefined),
+            ]);
+            if (present(pendingIntent)) {
               this.failed = new Error('存在未完成的保存，请先重新加载 Things 恢复，不能覆盖恢复记录。');
               throw this.failed;
             }
-            await this.assertCurrentSource();
-            if (this.binding?.schemaVersion === 1 && present(await this.host.loadData(NOTES_UPGRADE_FILE))) {
+            if (source?.mode !== 'database' || !sameDatabase(source.binding, this.binding!)) {
+              throw new Error('Things 数据源已在其他窗口升级或改变，请重新加载后再编辑。');
+            }
+            if (this.binding?.schemaVersion === 1 && present(pendingUpgrade)) {
               throw new Error('备注升级尚未完成，请先在设置中继续升级；原数据和备注文档已保留。');
             }
             const canIncrement = !!this.repository!.prepareIncrementalWrite && this.repository!.canWriteIncrementally?.(base, next);
-            // Ownership is always checked. Startup, refresh, structural edits and recovery
-            // validate every schema; task writes validate fresh touched AV schemas themselves.
-            await this.verifyLocation(!canIncrement);
+            // Ownership is always checked. Incremental writes skip both redundant 7-table schema reads
+            // and global SQLite flushes (falling back lazily if any carrier block appears missing);
+            // touched AV schemas are validated fresh by prepareIncrementalWrite and saveMerged.
+            await this.verifyLocation(!canIncrement, false, !canIncrement);
             const incremental = canIncrement ? await this.repository!.prepareIncrementalWrite!(base, next) : undefined;
             const latest = incremental ? incremental.latest : await this.repository!.load();
-            const observation = await this.observationFor(latest);
+            const { observation, savedJSON } = await this.observationFor(latest, { value: savedObservation });
             const merged = mergeTaskChanges(base, next, latest);
             const now = this.options.now?.() ?? Date.now();
             const planned = await planTaskTransitions(merged, observation, now);
-            const intent: WriteIntent = { schemaVersion: 1, binding: this.binding!, base, desired: planned.snapshot,
+            // mergeTaskChanges already 3-way merged tasks/archived onto latest, and planTaskTransitions
+            // computed completion/recurrence updates relative to latest. Keep caller's base for non-task
+            // collections (projects/areas/tags/trash) so saveMerged 3-way merges those collections safely.
+            const intentBase: LegacySnapshot = {
+              ...base,
+              tasks: clone(latest.tasks),
+              archived: clone(latest.archived),
+            };
+            const intent: WriteIntent = { schemaVersion: 1, binding: this.binding!, base: intentBase, desired: planned.snapshot,
               observation: planned.observation, createdAt: now };
-            this.snapshot = await this.commitIntent(intent, false, incremental);
+            this.snapshot = await this.commitIntent(intent, false, incremental, savedJSON);
           });
         } catch (error) {
           // commitIntent owns the failure latch once a journal may exist. Pure validation failures
@@ -433,8 +497,17 @@ export class StorageCoordinator {
         }
       } else {
         if (present(await this.host.loadData(SOURCE_FILE))) throw new Error('同步已送达数据库连接，请重新加载后继续编辑；旧文件未修改');
-        for (const [name, data] of Object.entries(requested)) await this.host.saveData(name, data);
-        this.snapshot = next;
+        try {
+          for (const [name, data] of Object.entries(requested)) {
+            await this.host.saveData(name, data);
+            const key = fileKey(name);
+            if (key && this.snapshot) this.snapshot[key] = clone(data);
+          }
+          this.snapshot = next;
+        } catch (error) {
+          try { this.snapshot = await readLegacy(this.host); } catch { /* keep partial updates already recorded */ }
+          throw error;
+        }
       }
     });
   }

@@ -1,15 +1,22 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, onMount } from "svelte";
 
   export let hour: number = 9;
   export let minute: number = 0;
 
   const dispatch = createEventDispatcher();
+  let hourListEl: HTMLElement;
+  let minuteListEl: HTMLElement;
 
   // 小时选项 0-23
   const hourOptions = Array.from({ length: 24 }, (_, i) => i);
   // 分钟选项 0, 5, 10, 15, ..., 55
   const minuteOptions = Array.from({ length: 12 }, (_, i) => i * 5);
+
+  onMount(() => {
+    hourListEl?.querySelector(".is-selected")?.scrollIntoView({ block: "center" });
+    minuteListEl?.querySelector(".is-selected")?.scrollIntoView({ block: "center" });
+  });
 
   function handleCancel() {
     dispatch("cancel");
@@ -24,7 +31,7 @@
   <div class="time-picker__scrolls">
     <div class="time-picker__scroll">
       <div class="time-picker__label">时</div>
-      <div class="time-picker__options">
+      <div class="time-picker__options" bind:this={hourListEl}>
         {#each hourOptions as h}
           <button
             class="time-picker__option"
@@ -39,7 +46,7 @@
     <div class="time-picker__separator">:</div>
     <div class="time-picker__scroll">
       <div class="time-picker__label">分</div>
-      <div class="time-picker__options">
+      <div class="time-picker__options" bind:this={minuteListEl}>
         {#each minuteOptions as m}
           <button
             class="time-picker__option"
@@ -61,8 +68,8 @@
 <style lang="scss">
   .time-picker {
     margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--b3-border-color);
+    padding-top: 10px;
+    border-top: 1px solid var(--things-border-subtle);
 
     &__scrolls {
       display: flex;
@@ -85,12 +92,16 @@
     }
 
     &__options {
-      height: 120px;
+      height: 124px;
       overflow-y: auto;
-      width: 60px;
-      border: 1px solid var(--b3-border-color);
-      border-radius: 6px;
-      scrollbar-width: thin;
+      width: 64px;
+      border: 1px solid var(--things-border-subtle);
+      border-radius: var(--things-radius-sm);
+      background: var(--things-surface-subtle);
+      scrollbar-width: none;
+      &::-webkit-scrollbar {
+        display: none;
+      }
     }
 
     &__separator {
@@ -106,17 +117,20 @@
       border: none;
       background: transparent;
       cursor: pointer;
-      font-size: 14px;
+      font: inherit;
+      font-size: 13.5px;
+      font-variant-numeric: tabular-nums;
       text-align: center;
       color: var(--b3-theme-on-surface);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &.is-selected {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
         font-weight: 600;
       }
     }
@@ -128,28 +142,30 @@
     }
 
     &__btn {
-      padding: 6px 16px;
+      padding: 6px 15px;
       border: none;
       background: transparent;
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
+      font-weight: 500;
       color: var(--b3-theme-on-surface);
-      border-radius: 4px;
-      transition: background-color 0.15s ease, opacity 0.15s ease;
+      border-radius: var(--things-radius-sm);
+      transition: background-color var(--things-transition-fast), filter var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &--primary {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
+        font-weight: 600;
 
-        // 必须显式重置背景：上面的通用 hover 会把底色改成 surface-light，
-        // 白底+白字会让"确定"按钮整个消失（两条规则特异性相同，靠声明顺序覆盖）
+        // 显式保持主色背景，避免被通用 hover 覆盖
         &:hover {
-          background: var(--b3-theme-primary);
-          opacity: 0.9;
+          background: var(--things-accent);
+          filter: brightness(1.06);
         }
       }
     }

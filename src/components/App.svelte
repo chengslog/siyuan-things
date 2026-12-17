@@ -22,28 +22,15 @@
 
   // ========== 空间计算 ==========
   // ThingsAvailableWidth = 标签页容器实际宽度（思源两侧 dock 开合都会反映到这里）
-  const TASK_RATIO = 0.25;           // 任务列表最小宽度 = 整个页面宽度的 1/4
-  const AI_RATIO = 0.2;              // AI 面板最小宽度 = 整个页面宽度的 1/5
-  const DEFAULT_AI_RATIO = 0.45;     // 默认双栏：任务列表约 55%，AI 面板约 45%
-  const DIVIDER_WIDTH = 4;           // 透明拖动热区宽度；与两侧小间距合计约 10px
-
+  const DIVIDER_WIDTH = 6;
+  const AI_WIDTH_KEY = 'siyuan-things:ai-panel-width';
   let rootEl: HTMLElement;
   let thingsWidth = 0;
   let viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1200;
 
-  // 任务列表最小宽度：整个页面（思源窗口）的 2/5
-  $: taskListMinWidth = Math.max(320, Math.round(viewportWidth * TASK_RATIO));
-  // AI 面板最小宽度：整个页面（思源窗口）的 1/5
-  $: aiPanelMinWidth = Math.max(320, Math.round(viewportWidth * AI_RATIO));
-
-  // 状态机（三态）：
-  // full      —— 任务列表 ≥2/5 且 AI 面板 ≥1/5：两列并排
-  // button    —— AI 面板缩到 1/5 后消失变按钮，任务列表全宽
-  // secondary —— 任务列表窄于页面的 2/5：隐藏任务列表，侧边栏为一级页面，点导航才展示
-  //
-  // 挤占优先级：任务列表先缩小 → 到 2/5 不再缩 → AI 面板缩小 → 到 1/5 消失变按钮。
-  // 网格中 TaskList 是 1fr（先吸收收缩），AI 面板宽度由 effectivePanelWidth 钳制，
-  // 钳制下限保证 TaskList ≥ 2/5、AI ≥ 1/5；两者都到下限时 FULL 条件打破，面板退出。
+  // 左侧 Dock 已从 thingsWidth 中扣除。空间不足时优先保留任务列表。
+  $: taskListMinWidth = Math.max(320, Math.round(viewportWidth * 0.25));
+  const aiPanelMinWidth = 320;
   $: canShowPanel = aiEnabled &&
     thingsWidth >= taskListMinWidth + aiPanelMinWidth + DIVIDER_WIDTH;
   let aiPanelMinimized = false;
@@ -79,14 +66,22 @@
   }
 
   // ========== 分隔条 2（TaskList ↔ AIChatCore）拖动 ==========
-  let aiPanelWidth = 0; // 0 = 未初始化，首次进入 FULL 时按设置/平分初始化
+  // 手动宽度只在当前设备记忆，0 表示随容器自适应。
+  let aiPanelWidth = 0;
+  function savePanelWidth() {
+    try {
+      if (aiPanelWidth) localStorage.setItem(AI_WIDTH_KEY, String(Math.round(aiPanelWidth)));
+      else localStorage.removeItem(AI_WIDTH_KEY);
+    } catch { /* 存储不可用时保留本次调整。 */ }
+  }
   let dividerStartX = 0;
   let dividerStartWidth = 0;
   let isDraggingDivider = false;
 
-  // 当前生效的 AI 面板宽度（钳制：AI ≥360，TaskList ≥ 页面 2/5）
+  $: availableWidth = thingsWidth - DIVIDER_WIDTH;
+  $: preferredPanelWidth = aiPanelWidth || Math.min(420, Math.round(availableWidth * 0.30));
   $: effectivePanelWidth = aiState === 'full'
-    ? Math.max(aiPanelMinWidth, Math.min(aiPanelWidth, thingsWidth - taskListMinWidth - DIVIDER_WIDTH))
+    ? Math.max(aiPanelMinWidth, Math.min(preferredPanelWidth, availableWidth - taskListMinWidth))
     : 0;
 
   function onDividerDown(e: MouseEvent) {
@@ -99,6 +94,7 @@
     document.body.style.userSelect = 'none';
     document.addEventListener('mousemove', onDividerMove);
     document.addEventListener('mouseup', onDividerUp);
+    window.addEventListener('blur', onDividerUp);
   }
 
   function onDividerMove(e: MouseEvent) {
@@ -110,43 +106,22 @@
   }
 
   function onDividerUp() {
+    if (!isDraggingDivider) return;
     isDraggingDivider = false;
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
     document.removeEventListener('mousemove', onDividerMove);
     document.removeEventListener('mouseup', onDividerUp);
-    plugin?.settingUtils?.setAndSave?.('aiPanelWidth', Math.round(aiPanelWidth));
+    window.removeEventListener('blur', onDividerUp);
+    savePanelWidth();
   }
 
-  function resetLayoutToDefault() {
-    measureWidth();
-    if (thingsWidth <= 0) return;
-    aiPanelWidth = Math.round((thingsWidth - DIVIDER_WIDTH) * DEFAULT_AI_RATIO);
-    plugin?.settingUtils?.setAndSave?.('aiPanelWidth', Math.round(aiPanelWidth));
-  }
-
-  // 双击分隔条：恢复默认比例（任务列表约 55%，AI 面板约 45%）
   function onDividerDblClick() {
-    if (aiState !== 'full') return;
-    resetLayoutToDefault();
+    aiPanelWidth = 0;
+    savePanelWidth();
   }
 
-  function handleResetLayout() {
-    // Dock 展开期间由 ResizeObserver 连续保持 55:45，稳定后保存最终宽度。
-    followDefaultRatio = true;
-    if (layoutFollowTimer !== null) window.clearTimeout(layoutFollowTimer);
-    requestAnimationFrame(resetLayoutToDefault);
-    layoutFollowTimer = window.setTimeout(() => {
-      resetLayoutToDefault();
-      followDefaultRatio = false;
-      layoutFollowTimer = null;
-    }, 700);
-  }
-
-  // ========== 宽度监听 ==========
   let resizeObserver: ResizeObserver | null = null;
-  let layoutFollowTimer: number | null = null;
-  let followDefaultRatio = false;
 
   function measureWidth() {
     if (!rootEl) return;
@@ -162,9 +137,6 @@
     if (!w) w = window.innerWidth;
     if (Math.abs(w - thingsWidth) > 1) {
       thingsWidth = w;
-      if (followDefaultRatio) {
-        aiPanelWidth = Math.round((w - DIVIDER_WIDTH) * DEFAULT_AI_RATIO);
-      }
     }
   }
 
@@ -178,6 +150,10 @@
   }
 
   onMount(() => {
+    try {
+      const saved = Number(localStorage.getItem(AI_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= aiPanelMinWidth) aiPanelWidth = saved;
+    } catch { /* 使用自动宽度。 */ }
     if (rootEl) {
       measureWidth();
       requestAnimationFrame(measureWidth);
@@ -189,18 +165,16 @@
     window.addEventListener("resize", handleWindowResize);
     window.addEventListener("things-open-ai", handleOpenAI as EventListener);
     window.addEventListener("things-navigate", onNavigate as EventListener);
-    window.addEventListener("things-reset-layout", handleResetLayout);
     window.addEventListener("things-ai-config-change", handleAIConfigChange);
   });
 
   onDestroy(() => {
+    onDividerUp();
     plugin?.releaseThingsNavigation?.(rootEl);
     resizeObserver?.disconnect();
-    if (layoutFollowTimer !== null) window.clearTimeout(layoutFollowTimer);
     window.removeEventListener("resize", handleWindowResize);
     window.removeEventListener("things-open-ai", handleOpenAI as EventListener);
     window.removeEventListener("things-navigate", onNavigate as EventListener);
-    window.removeEventListener("things-reset-layout", handleResetLayout);
     window.removeEventListener("things-ai-config-change", handleAIConfigChange);
   });
 
@@ -237,18 +211,27 @@
   function getAIConfig(): AIConfig { return readAISettings(plugin?.settingUtils); }
   let aiConfig = getAIConfig();
 
-  // 首次进入 FULL 时初始化 AI 面板宽度：有保存值则用保存值，
-  // 否则让 AI 面板略窄于任务列表（约 45:55）。
-  $: {
-    if (aiPanelWidth === 0 && thingsWidth > 0) {
-      const saved = plugin?.settingUtils?.get?.('aiPanelWidth');
-      if (typeof saved === 'number' && saved > 0) {
-        aiPanelWidth = saved;
-      } else {
-        aiPanelWidth = Math.round((thingsWidth - DIVIDER_WIDTH) * DEFAULT_AI_RATIO);
-      }
-    }
+  // 二级模式顶部条显示可读中文视图名称
+  function getSecondaryTitle(v: ViewType, id?: string): string {
+    const labels: Record<string, string> = {
+      inbox: "收件箱",
+      today: "今天",
+      upcoming: "计划",
+      anytime: "随时",
+      someday: "某天",
+      log: "日志",
+      projects: "项目",
+      areas: "区域",
+      tags: "标签",
+      search: "快速查找",
+    };
+    if (v === "project" && id) return store.projects.get(id)?.name || "项目";
+    if (v === "area" && id) return store.areas.get(id)?.name || "区域";
+    if (v === "tag" && id) return store.tags.get(id)?.name || "标签";
+    return labels[v] || "Things";
   }
+
+  $: secondaryTitle = getSecondaryTitle(view, viewId);
 </script>
 
 <div class="app-shell" bind:this={rootEl} class:is-full={aiState === 'full'}>
@@ -258,9 +241,9 @@
       {#if aiState === 'secondary'}
         <div class="app-shell__secondary-bar">
           <button class="app-shell__secondary-back" on:click={() => navOpened = false} title="收起任务列表，回到侧边栏">
-            ← 收起
+            ← 返回
           </button>
-          <span class="app-shell__secondary-title">{view}</span>
+          <span class="app-shell__secondary-title">{secondaryTitle}</span>
         </div>
       {/if}
       <TaskList
@@ -291,7 +274,7 @@
       class:is-dragging={isDraggingDivider}
       on:mousedown={onDividerDown}
       on:dblclick={onDividerDblClick}
-      title="拖动调整 AI 面板宽度，双击恢复 55:45"
+      title="拖动调整 AI 面板宽度，双击恢复自动宽度"
     ></div>
   {/if}
 
@@ -341,11 +324,9 @@
     &__main-card {
       margin: 0;
       border-radius: var(--b3-border-radius-b, 12px);
-      border: 1px solid var(--b3-border-color);
+      border: 1px solid var(--things-border);
       background: var(--b3-theme-background);
-      box-shadow:
-        0 1px 2px rgba(15, 23, 42, 0.06),
-        0 8px 24px rgba(15, 23, 42, 0.08);
+      box-shadow: var(--things-shadow-shell);
       box-sizing: border-box;
       position: relative;
       overflow: hidden;
@@ -372,26 +353,24 @@
     &__secondary-placeholder {
       margin: 0;
       border-radius: var(--b3-border-radius-b, 12px);
-      border: 1px solid var(--b3-border-color);
+      border: 1px solid var(--things-border);
       background: var(--b3-theme-background);
-      box-shadow:
-        0 1px 2px rgba(15, 23, 42, 0.06),
-        0 8px 24px rgba(15, 23, 42, 0.08);
+      box-shadow: var(--things-shadow-shell);
       box-sizing: border-box;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 8px;
+      gap: 10px;
       color: var(--b3-theme-on-surface-light);
-      font-size: 13px;
+      font-size: 13.5px;
       height: 100%;
 
       svg {
         width: 40px;
         height: 40px;
-        color: var(--b3-theme-primary);
-        opacity: 0.7;
+        color: var(--things-accent);
+        opacity: 0.72;
       }
 
       p {
@@ -401,15 +380,17 @@
 
     &__secondary-hint {
       font-size: 12px;
+      opacity: 0.85;
     }
 
     // ===== 二级模式：顶部返回条 =====
     &__secondary-bar {
       display: flex;
       align-items: center;
-      gap: 8px;
-      padding: 8px 12px;
-      border-bottom: 1px solid var(--b3-border-color);
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
       flex-shrink: 0;
     }
 
@@ -417,33 +398,48 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 4px 10px;
-      border: none;
-      border-radius: 6px;
-      background: var(--b3-theme-surface-light);
+      padding: 5px 10px;
+      border: 1px solid var(--things-border-subtle);
+      border-radius: var(--things-radius-sm);
+      background: var(--b3-theme-background);
       color: var(--b3-theme-on-surface);
+      font: inherit;
       font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
+      transition:
+        background-color var(--things-transition-fast),
+        border-color var(--things-transition-fast),
+        color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface);
-        color: var(--b3-theme-primary);
+        border-color: var(--things-accent-border);
+        background: var(--things-accent-soft);
+        color: var(--things-accent-text);
+      }
+
+      &:focus-visible {
+        outline: none;
+        box-shadow: var(--things-focus-ring);
       }
     }
 
     &__secondary-title {
-      font-size: 13px;
+      font-size: 13.5px;
       font-weight: 600;
-      color: var(--b3-theme-on-surface);
+      color: var(--b3-theme-on-background);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     // ===== 分隔条 2 =====
     &__divider {
-      width: 4px;
+      width: 6px;
       margin: 0;
       cursor: col-resize;
       background: transparent;
-      transition: background 0.15s;
+      transition: background-color var(--things-transition-fast);
       position: relative;
       flex-shrink: 0;
 
@@ -452,21 +448,21 @@
         position: absolute;
         left: 50%;
         top: 50%;
-        height: 56px;
-        width: 2px;
-        border-radius: 999px;
+        height: 48px;
+        width: 3px;
+        border-radius: var(--things-radius-pill);
         transform: translate(-50%, -50%);
         background: transparent;
-        transition: width 0.15s, height 0.15s, background 0.15s, opacity 0.15s;
+        transition: width var(--things-transition-fast), height var(--things-transition-fast), background-color var(--things-transition-fast), opacity var(--things-transition-fast);
         opacity: 0;
       }
 
       &:hover::after,
       &.is-dragging::after {
-        background: var(--b3-theme-primary);
-        width: 2px;
+        background: var(--things-accent);
+        width: 3px;
         height: 72px;
-        opacity: 0.62;
+        opacity: 0.68;
       }
     }
 

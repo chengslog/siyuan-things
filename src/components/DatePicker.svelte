@@ -10,6 +10,7 @@
   import { Icon, ICON_COLORS } from "@/icons";
 
   export let timestamp: number | undefined = undefined;
+  export let someday: boolean = false;
   export let showClear: boolean = true;
 
   const dispatch = createEventDispatcher();
@@ -18,9 +19,11 @@
   let windowStart = getTodayStart();
   let showTimePicker = false;
 
-  // 时间状态
-  let selectedHour = 9;
-  let selectedMinute = 0;
+  // 时间状态（若已有具体提醒时间则回显其时分，否则默认 09:00）
+  const initialDate = timestamp ? new Date(timestamp) : null;
+  const initialHasTime = !!(initialDate && (initialDate.getHours() > 0 || initialDate.getMinutes() > 0));
+  let selectedHour = initialHasTime ? initialDate!.getHours() : 9;
+  let selectedMinute = initialHasTime ? initialDate!.getMinutes() : 0;
 
   // 滚动日历数据 + 派生展示
   $: rollingDays = generateRollingCalendar(windowStart, 6);
@@ -170,7 +173,7 @@
   {/if}
 
   <!-- 清除 -->
-  {#if showClear && timestamp}
+  {#if showClear && (timestamp || someday)}
     <div class="date-picker__separator"></div>
     <button class="date-picker__option date-picker__option--clear" on:click={(e) => { e.stopPropagation(); handleQuickOption("clear"); }}>
       <span class="date-picker__icon"><Icon name="iconThingsX" size={16} /></span>
@@ -188,25 +191,27 @@
       align-items: center;
       gap: 8px;
       width: 100%;
-      padding: 8px 12px;
+      padding: 8px 10px;
       border: none;
       background: transparent;
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
       text-align: left;
       color: var(--b3-theme-on-surface);
-      border-radius: 4px;
+      border-radius: var(--things-radius-sm);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &--clear {
         color: var(--b3-theme-on-surface-light);
 
         &:hover {
-          color: var(--b3-theme-error);
-          background: var(--b3-theme-surface-light);
+          color: var(--things-danger);
+          background: var(--things-danger-soft);
         }
       }
     }
@@ -217,7 +222,7 @@
 
       // 开始提醒铃铛：琥珀色（与任务卡开始提醒胶囊同义）
       &--start {
-        color: #b45309;
+        color: var(--things-warning);
       }
     }
 
@@ -227,8 +232,8 @@
 
     &__separator {
       height: 1px;
-      background: var(--b3-border-color);
-      margin: 4px 0;
+      background: var(--things-border-subtle);
+      margin: 5px 0;
     }
 
     &__calendar {
@@ -301,26 +306,32 @@
       border: none;
       background: transparent;
       cursor: pointer;
-      font-size: 12px;
+      font: inherit;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
       color: var(--b3-theme-on-surface);
       border-radius: 50%;
       display: flex;
       align-items: center;
       justify-content: center;
       margin: 0 auto;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &.is-today {
         font-weight: 600;
-        color: var(--b3-theme-primary);
+        color: var(--things-accent-text);
+        box-shadow: inset 0 0 0 1px var(--things-accent-border-strong);
       }
 
       &.is-selected {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
+        font-weight: 600;
+        box-shadow: none;
       }
 
       &--empty {

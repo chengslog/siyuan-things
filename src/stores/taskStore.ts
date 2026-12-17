@@ -37,20 +37,16 @@ export class TaskStore extends BaseStore<Task> {
     await super.delete(id);
   }
 
-  /** 删除标签前批量清理当前、归档和回收记录中的任务引用。 */
-  async removeTagFromAll(tagId: string): Promise<string[]> {
+  /** 仅在内存中移除标签引用（供 removeTagFromAll 与多 Store 原子事务复用）。 */
+  removeTagLocally(tagId: string): string[] {
     const changedIds = new Set<string>();
     const now = Date.now();
-    let activeChanged = false;
-    let archiveChanged = false;
-    let trashChanged = false;
 
     for (const task of this.items.values()) {
       const tags = removeTagId(task.tags, tagId);
       if (!tags) continue;
       this.items.set(task.id, { ...task, tags, updated: now });
       changedIds.add(task.id);
-      activeChanged = true;
     }
 
     for (const task of this.archivedItems.values()) {
@@ -58,7 +54,6 @@ export class TaskStore extends BaseStore<Task> {
       if (!tags) continue;
       this.archivedItems.set(task.id, { ...task, tags, updated: now });
       changedIds.add(task.id);
-      archiveChanged = true;
     }
 
     // Native recovery snapshots are immutable history, not current task references.
@@ -67,21 +62,31 @@ export class TaskStore extends BaseStore<Task> {
         const tags = removeTagId(task.tags, tagId);
         if (!tags) return task;
         changedIds.add(task.id);
-        trashChanged = true;
         return { ...task, tags, updated: now };
       });
     }
 
-    if (activeChanged || archiveChanged || trashChanged) await this.persistTaskCollections();
-    if (changedIds.size > 0) this.emit({ type: 'update', ids: [...changedIds] });
     return [...changedIds];
+  }
+
+  /** 删除标签前批量清理当前、归档和回收记录中的任务引用。 */
+  async removeTagFromAll(tagId: string): Promise<string[]> {
+    const changedIds = this.removeTagLocally(tagId);
+    if (changedIds.length > 0) await this.persistTaskCollections();
+    if (changedIds.length > 0) this.emit({ type: 'update', ids: changedIds });
+    return changedIds;
+  }
+
+  /** 仅在内存中清空当前、归档与回收任务（供多 Store 原子事务复用）。 */
+  override clearLocally(): void {
+    this.items.clear();
+    this.archivedItems.clear();
+    this.trashBatches = [];
   }
 
   /** 清空当前、归档及回收记录中的全部任务。 */
   async clear(): Promise<void> {
-    this.items.clear();
-    this.archivedItems.clear();
-    this.trashBatches = [];
+    this.clearLocally();
     await this.persistTaskCollections();
     this.emit({ type: 'change', ids: [] });
   }
@@ -391,6 +396,27 @@ export class TaskStore extends BaseStore<Task> {
     return updated;
   }
 
+  /** 仅在内存中批量修改任务字段（供 updateTasksBatch 与多 Store 原子事务复用）。 */
+  applyTaskChangesLocally(patches: Array<{ id: string; changes: Partial<Task> }>): void {
+    const now = Date.now();
+    for (const { id, changes } of patches) {
+      const task = this.items.get(id);
+      if (!task) continue;
+      let changed = false;
+      const next: Task = { ...task };
+      for (const key of Object.keys(changes) as Array<keyof Task>) {
+        const value = changes[key];
+        if (task[key] !== value) {
+          (next as unknown as Record<string, unknown>)[key] = value;
+          changed = true;
+        }
+      }
+      if (!changed) continue;
+      next.updated = now;
+      this.items.set(id, next);
+    }
+  }
+
   /**
    * 批量更新任务：内存统一修改后单次落盘、单次通知。
    * 逐条 updateTask 每次都会全量落盘并触发一次列表重排（拖动排序后列表连环抖动数秒），
@@ -398,24 +424,8 @@ export class TaskStore extends BaseStore<Task> {
    */
   async updateTasksBatch(patches: Array<{ id: string; changes: Partial<Task> }>): Promise<void> {
     if (patches.length === 0) return;
-    const now = Date.now();
     await this.batch(() => {
-      for (const { id, changes } of patches) {
-        const task = this.items.get(id);
-        if (!task) continue;
-        let changed = false;
-        const next: Task = { ...task };
-        for (const key of Object.keys(changes) as Array<keyof Task>) {
-          const value = changes[key];
-          if (task[key] !== value) {
-            (next as unknown as Record<string, unknown>)[key] = value;
-            changed = true;
-          }
-        }
-        if (!changed) continue;
-        next.updated = now;
-        this.items.set(id, next);
-      }
+      this.applyTaskChangesLocally(patches);
     }, patches.map(({ id, changes }) => ({ id, fields: Object.keys(changes) })));
   }
 

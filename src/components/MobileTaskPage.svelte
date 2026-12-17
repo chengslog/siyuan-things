@@ -85,6 +85,14 @@
     window.removeEventListener("resize", updateViewport);
     document.body.classList.remove("things-mobile-page-open");
     window.removeEventListener("popstate", handlePopState);
+    if (historyEntryAdded && history.state?.thingsMobileTaskPage) {
+      historyEntryAdded = false;
+      try {
+        history.back();
+      } catch {
+        // best effort
+      }
+    }
   });
 </script>
 

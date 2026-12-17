@@ -1,7 +1,7 @@
 import type { Plugin } from 'siyuan';
 import type { Area } from '@/types';
-import { BaseStore } from './base';
-import { genUUID } from '@/utils/id';
+import { BaseStore } from './base.ts';
+import { genUUID } from '../utils/id.ts';
 
 export class AreaStore extends BaseStore<Area> {
   constructor(plugin: Plugin) {

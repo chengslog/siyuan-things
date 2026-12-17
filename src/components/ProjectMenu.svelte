@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
+  import { showMessage } from "siyuan";
   import type { StoreManager } from "@/stores";
   import type { Project, ProjectStatus } from "@/types";
   import DeadlinePicker from "./DeadlinePicker.svelte";
@@ -7,7 +8,7 @@
   import { mobileSheet } from '@/utils/mobileSheet';
   export let mobile = false;
   function positionMenu(node: HTMLElement) {
-    return mobile ? mobileSheet(node, () => { showMenu = false; showPanel = null; }) : smartPosition(node);
+    return mobile ? mobileSheet(node, closeAll) : smartPosition(node);
   }
 
   export let store: StoreManager;
@@ -18,9 +19,10 @@
   let showPanel: "deadline" | "area" | null = null;
   let menuEl: HTMLElement;
   let areaStoreVersion = 0;
+  let listenerTimer: ReturnType<typeof setTimeout> | null = null;
 
   onMount(() => store.areas.on(() => areaStoreVersion++));
-  onDestroy(() => document.removeEventListener("click", closeOnOutside));
+  onDestroy(closeAll);
 
   $: areas = readAreas(store, areaStoreVersion);
 
@@ -28,8 +30,22 @@
     return manager.areas.getAll().sort((a, b) => a.order - b.order);
   }
 
+  function closeAll() {
+    showMenu = false;
+    showPanel = null;
+    if (listenerTimer !== null) {
+      clearTimeout(listenerTimer);
+      listenerTimer = null;
+    }
+    document.removeEventListener("click", closeOnOutside);
+  }
+
   function toggleMenu() {
-    showMenu = !showMenu;
+    if (showMenu || showPanel) {
+      closeAll();
+      return;
+    }
+    showMenu = true;
     showPanel = null;
     syncListener();
   }
@@ -41,18 +57,24 @@
   }
 
   function syncListener() {
+    if (listenerTimer !== null) {
+      clearTimeout(listenerTimer);
+      listenerTimer = null;
+    }
     document.removeEventListener("click", closeOnOutside);
     if (showMenu || showPanel) {
-      setTimeout(() => document.addEventListener("click", closeOnOutside), 0);
+      listenerTimer = setTimeout(() => {
+        listenerTimer = null;
+        if (showMenu || showPanel) document.addEventListener("click", closeOnOutside);
+      }, 0);
     }
   }
 
   function closeOnOutside(event: MouseEvent) {
-    if ((event.target as HTMLElement).closest('.things-mobile-sheet')) return;
-    if (menuEl && !menuEl.contains(event.target as HTMLElement)) {
-      showMenu = false;
-      showPanel = null;
-      document.removeEventListener("click", closeOnOutside);
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.project-menu__popup, .things-mobile-sheet')) return;
+    if (menuEl && target && !menuEl.contains(target)) {
+      closeAll();
     }
   }
 
@@ -64,18 +86,30 @@
   }
 
   async function setStatus(status: ProjectStatus) {
-    await store.projects.updateProject(project.id, { status });
-    showMenu = false;
+    closeAll();
+    try {
+      await store.projects.updateProject(project.id, { status });
+    } catch (error) {
+      showMessage(`更新项目状态失败：${(error as Error).message}`, 5000, "error");
+    }
   }
 
   async function moveToArea(areaId?: string) {
-    await store.projects.updateProject(project.id, { areaId });
-    showPanel = null;
+    closeAll();
+    try {
+      await store.projects.updateProject(project.id, { areaId });
+    } catch (error) {
+      showMessage(`移动项目到区域失败：${(error as Error).message}`, 5000, "error");
+    }
   }
 
-  function handleDeadlineChange(event: CustomEvent) {
-    store.projects.updateProject(project.id, { deadline: event.detail.timestamp });
-    showPanel = null;
+  async function handleDeadlineChange(event: CustomEvent) {
+    closeAll();
+    try {
+      await store.projects.updateProject(project.id, { deadline: event.detail.timestamp });
+    } catch (error) {
+      showMessage(`更新截止日期失败：${(error as Error).message}`, 5000, "error");
+    }
   }
 </script>
 
@@ -86,7 +120,7 @@
     class:is-open={showMenu || showPanel}
     title="项目管理"
     aria-label="项目管理"
-    aria-expanded={showMenu || showPanel}
+    aria-expanded={Boolean(showMenu || showPanel)}
     on:click={toggleMenu}
   >
     <span class="project-menu__dots" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -98,7 +132,7 @@
         设定截止日期{project.deadline ? "（已有）" : ""}
       </button>
       <button class="project-menu__item" on:click={menuAction(() => openPanel("area"))}>移动到区域 ▸</button>
-      <button class="project-menu__item" on:click={menuAction(() => { showMenu = false; dispatch("addheading"); })}>添加标题分组</button>
+      <button class="project-menu__item" on:click={menuAction(() => { closeAll(); dispatch("addheading"); })}>添加标题分组</button>
 
       <div class="project-menu__separator"></div>
 
@@ -117,7 +151,7 @@
       <DeadlinePicker
         timestamp={project.deadline}
         on:change={handleDeadlineChange}
-        on:close={() => (showPanel = null)}
+        on:close={closeAll}
       />
     </div>
   {/if}
@@ -150,26 +184,26 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 30px;
-      height: 24px;
+      width: 32px;
+      height: 26px;
       padding: 0;
       border: 1px solid transparent;
-      border-radius: 7px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       color: var(--b3-theme-on-surface-light);
       cursor: pointer;
-      transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+      transition: color var(--things-transition-fast), background-color var(--things-transition-fast), border-color var(--things-transition-fast);
 
       &:hover,
       &.is-open {
-        border-color: color-mix(in srgb, #3b7ff0 34%, var(--b3-border-color));
-        background: color-mix(in srgb, #3b7ff0 10%, var(--b3-theme-background));
-        color: #3b7ff0;
+        border-color: var(--things-accent-border);
+        background: var(--things-accent-soft);
+        color: var(--things-accent-text);
       }
 
       &:focus-visible {
-        outline: 2px solid color-mix(in srgb, #3b7ff0 72%, white);
-        outline-offset: 2px;
+        outline: none;
+        box-shadow: var(--things-focus-ring);
       }
     }
 
@@ -194,16 +228,39 @@
       top: calc(100% + 6px);
       left: 0;
       z-index: 60;
-      min-width: 180px;
+      min-width: 186px;
       padding: 6px;
-      background: var(--b3-theme-surface);
-      border: 1px solid var(--b3-border-color);
-      border-radius: 8px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+      background: var(--things-surface-elevated);
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-md);
+      box-shadow: var(--things-shadow-popover);
+      transform-origin: top right;
+      animation: project-menu-pop 130ms var(--things-ease);
 
       &--area {
         max-height: 240px;
         overflow-y: auto;
+      }
+
+      :global(.things-mobile-sheet) & {
+        animation: none;
+      }
+    }
+
+    @keyframes project-menu-pop {
+      from {
+        opacity: 0;
+        transform: translate3d(0, -3px, 0) scale(0.975);
+      }
+      to {
+        opacity: 1;
+        transform: translate3d(0, 0, 0) scale(1);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      &__popup {
+        animation: none !important;
       }
     }
 
@@ -212,19 +269,22 @@
       width: 100%;
       padding: 7px 10px;
       border: none;
-      border-radius: 6px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       color: var(--b3-theme-on-surface);
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
       text-align: left;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &.is-selected {
-        color: var(--b3-theme-primary);
+        background: var(--things-accent-soft);
+        color: var(--things-accent-text);
         font-weight: 600;
       }
     }
@@ -232,7 +292,7 @@
     &__separator {
       height: 1px;
       margin: 5px 4px;
-      background: var(--b3-border-color);
+      background: var(--things-border-subtle);
     }
   }
 </style>

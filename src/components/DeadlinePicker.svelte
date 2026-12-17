@@ -18,9 +18,11 @@
   let windowStart = getTodayStart();
   let showTimePicker = false;
 
-  // 时间状态（若已有截止时间则回显其时分，否则默认 18:00 即“今晚”）
-  let selectedHour = timestamp ? new Date(timestamp).getHours() : 18;
-  let selectedMinute = timestamp ? new Date(timestamp).getMinutes() : 0;
+  // 时间状态（若已有具体截止时间则回显其时分，纯日期 00:00 默认 18:00 即“今晚”）
+  const initialDate = timestamp ? new Date(timestamp) : null;
+  const initialHasTime = !!(initialDate && (initialDate.getHours() > 0 || initialDate.getMinutes() > 0));
+  let selectedHour = initialHasTime ? initialDate!.getHours() : 18;
+  let selectedMinute = initialHasTime ? initialDate!.getMinutes() : 0;
 
   // 滚动日历数据 + 派生展示
   $: rollingDays = generateRollingCalendar(windowStart, 6);
@@ -177,25 +179,27 @@
       align-items: center;
       gap: 8px;
       width: 100%;
-      padding: 8px 12px;
+      padding: 8px 10px;
       border: none;
       background: transparent;
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
       text-align: left;
       color: var(--b3-theme-on-surface);
-      border-radius: 4px;
+      border-radius: var(--things-radius-sm);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &--clear {
         color: var(--b3-theme-on-surface-light);
 
         &:hover {
-          color: var(--b3-theme-error);
-          background: var(--b3-theme-surface-light);
+          color: var(--things-danger);
+          background: var(--things-danger-soft);
         }
       }
     }
@@ -206,7 +210,7 @@
 
       // 截止提醒铃铛：红色（与任务卡截止提醒胶囊同义）
       &--deadline {
-        color: #dc2626;
+        color: var(--things-danger);
       }
     }
 
@@ -216,8 +220,8 @@
 
     &__separator {
       height: 1px;
-      background: var(--b3-border-color);
-      margin: 4px 0;
+      background: var(--things-border-subtle);
+      margin: 5px 0;
     }
 
     &__calendar {
@@ -290,26 +294,32 @@
       border: none;
       background: transparent;
       cursor: pointer;
-      font-size: 12px;
+      font: inherit;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
       color: var(--b3-theme-on-surface);
       border-radius: 50%;
       display: flex;
       align-items: center;
       justify-content: center;
       margin: 0 auto;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &.is-today {
         font-weight: 600;
-        color: var(--b3-theme-primary);
+        color: var(--things-accent-text);
+        box-shadow: inset 0 0 0 1px var(--things-accent-border-strong);
       }
 
       &.is-selected {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
+        font-weight: 600;
+        box-shadow: none;
       }
 
       &--empty {

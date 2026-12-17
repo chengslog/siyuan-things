@@ -9,28 +9,42 @@
     if (from < 0) return;
     const [group] = groups.splice(from, 1);
     groups.splice(drop.toIndex, 0, group);
-    await store.projects.reorderHeadings(viewId, groups);
+    try {
+      await store.projects.reorderHeadings(viewId, groups);
+    } catch (error) {
+      showMessage(`分组排序保存失败：${(error as Error).message}`, 5000, "error");
+    }
   }
   import { onMount, tick, getContext, createEventDispatcher } from "svelte";
-  import { cubicOut } from "svelte/easing";
-  import { flip } from "svelte/animate";
-  import { slide } from "svelte/transition";
+  import { quartOut } from "svelte/easing";
+  import { cardCollapse, thingsFlip, animateGroupExpand, animateGroupCollapse, groupScrollShift, type GroupSiblingSnapshot } from "@/utils/motion";
   import TaskCard from "./TaskCard.svelte";
+  import TaskMount from "./TaskMount.svelte";
   import DragSort from "./DragSort.svelte";
-  import type { ViewType, Task, StoreEvent } from "@/types";
+  import type { ViewType, Task, Project, ProjectStatus, StoreEvent } from "@/types";
   import type { StoreManager } from "@/stores";
-  import { showMessage } from "siyuan";
+  import { showMessage, confirm as siyuanConfirm } from "siyuan";
   import { Icon, getViewIconId, ICON_COLORS } from "@/icons";
   import ProjectPanel from "./ProjectPanel.svelte";
   import ProjectMenu from "./ProjectMenu.svelte";
   import EntityForm from "./EntityForm.svelte";
+  import EntityNotes from "./EntityNotes.svelte";
   import ProjectOverview from "./ProjectOverview.svelte";
   import AreaOverview from "./AreaOverview.svelte";
   import TagOverview from "./TagOverview.svelte";
   import { moveProjectGroup, normalizeProjectGroupOrder } from "@/utils/projectGrouping";
   import { findViewportCreateTarget } from "@/utils/createPosition";
   import { selectAreaTasks } from "@/utils/areaTasks";
-  import { hasStartDateArrived } from "@/utils/date";
+  import {
+    collectViewFilterOptions,
+    filterTasksByViewOption,
+    getViewFilterCreatePreset,
+    isTagFilterableView,
+    resolveSelectedViewFilterKey,
+    toggleViewFilterSelection,
+  } from "@/utils/viewTagFilter";
+  import { hasStartDateArrived, isOverdue } from "@/utils/date";
+  import { formatDateFull } from "@/utils/calendar";
   import { placeCreatedTask, planTaskOrder, sortByTaskDateBuckets, taskDateBucket, type TaskDropPosition } from '@/utils/taskOrder';
   import { taskCreationFailures, taskCreationNotice, type TaskSubmission } from '@/stores/taskCreationFailures';
 
@@ -56,6 +70,117 @@
   let showCreateForm = false;
   $: failedCreations = taskCreationFailures(store.tasks);
   let selectedAreaProjectId: string | undefined;
+  let selectedViewFilterKey: string | undefined;
+  let isListScrolled = false;
+  let filterBarExpanded = false;
+  let filterHiddenCount = 0;
+  let filterTwoRowMaxHeight: number | null = null;
+  let filterFullHeight: number | null = null;
+  let listWidth = 720;
+
+  function observeListWidth(node: HTMLElement) {
+    const update = () => {
+      const w = node.clientWidth;
+      if (w > 0) listWidth = w;
+    };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    ro?.observe(node);
+    update();
+    return {
+      destroy() {
+        ro?.disconnect();
+      },
+    };
+  }
+
+  function observeFilterBar(node: HTMLElement, _key: string) {
+    let frame: number | undefined;
+    let lastWidth = -1;
+    const measure = () => {
+      if (mobile) {
+        filterHiddenCount = 0;
+        filterTwoRowMaxHeight = null;
+        filterFullHeight = null;
+        return;
+      }
+      const pills = Array.from(node.querySelectorAll<HTMLElement>("[data-filter-pill]"));
+      if (pills.length === 0) {
+        filterHiddenCount = 0;
+        filterTwoRowMaxHeight = null;
+        filterFullHeight = null;
+        return;
+      }
+      const rowTops: number[] = [];
+      let row2Bottom = 0;
+      let hidden = 0;
+      let activeHidden = false;
+      for (const pill of pills) {
+        const top = pill.offsetTop;
+        let rowIdx = rowTops.findIndex((t) => Math.abs(t - top) <= 4);
+        if (rowIdx === -1) {
+          rowTops.push(top);
+          rowIdx = rowTops.length - 1;
+        }
+        if (rowIdx < 2) {
+          row2Bottom = Math.max(row2Bottom, pill.offsetTop + pill.offsetHeight);
+        } else {
+          hidden += 1;
+          if (pill.classList.contains("is-active")) activeHidden = true;
+        }
+      }
+      filterHiddenCount = hidden;
+      filterTwoRowMaxHeight = hidden > 0 ? row2Bottom + 8 : null;
+      filterFullHeight = hidden > 0 ? Math.max(node.scrollHeight + 8, row2Bottom + 48) : null;
+      if (hidden === 0) filterBarExpanded = false;
+      else if (activeHidden && !filterBarExpanded) filterBarExpanded = true;
+    };
+    const schedule = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        measure();
+      });
+    };
+    // 仅宽度变化时重测折行，避免 max-height 展开/收起过渡期间每帧触发 ResizeObserver 强制回流
+    const onResize = () => {
+      const width = node.clientWidth;
+      if (lastWidth >= 0 && Math.abs(width - lastWidth) < 1) return;
+      lastWidth = width;
+      schedule();
+    };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
+    ro?.observe(node);
+    lastWidth = node.clientWidth;
+    measure();
+    schedule();
+    return {
+      update(_nextKey: string) {
+        lastWidth = node.clientWidth;
+        void tick().then(schedule);
+      },
+      destroy() {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        ro?.disconnect();
+        filterHiddenCount = 0;
+        filterTwoRowMaxHeight = null;
+        filterFullHeight = null;
+      },
+    };
+  }
+
+  function applyFilterChange(updater: () => void) {
+    suppressOutro = true;
+    suppressTaskLayoutMotion = true;
+    allowGroupBlockMotion = false;
+    updater();
+    tick().then(() => {
+      suppressOutro = false;
+      requestAnimationFrame(() => {
+        suppressTaskLayoutMotion = false;
+        allowGroupBlockMotion = true;
+      });
+    });
+  }
   // 创建卡片关闭时，下方任务只做即时补位；若同时执行 FLIP，会看到已有任务向上的拖影。
   let suppressTaskLayoutMotion = false;
   let suppressDragLayoutMotion = false;
@@ -108,11 +233,28 @@
   }
   let refreshKey = 0;
   let itemsEl: HTMLElement;
+  const visibleRows = ".task-list__group-body:not(.is-folded) .task-list__item-wrapper";
+  let rowObserver: IntersectionObserver | undefined;
+  const deferredRows = new WeakMap<Element, () => void>();
+  function observeRow(node: HTMLElement, show: () => void) {
+    rowObserver ??= new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) deferredRows.get(entry.target)?.();
+      }
+    }, { root: node.closest(".task-list__items"), rootMargin: "480px 0px" });
+    deferredRows.set(node, show);
+    rowObserver.observe(node);
+    return () => {
+      rowObserver?.unobserve(node);
+      deferredRows.delete(node);
+    };
+  }
   let searchInput: HTMLInputElement;
 
-  // 跨组拖拽：按分组 key 注册 DragSort 实例与分组块 DOM
+  // 跨组拖拽：按分组 key 注册 DragSort 实例与分组块/正文 DOM
   let dragSortRefs: Record<string, DragSort> = {};
   let groupBlockRefs: Record<string, HTMLElement> = {};
+  let groupBodyRefs: Record<string, HTMLElement> = {};
   let dragFromGroup: string | null = null;
   let dragOverGroup: string | null = null;
 
@@ -121,30 +263,34 @@
   let addingHeading = false;
   let headingDraft = "";
   let headingAddInputEl: HTMLInputElement;
+  let headingEditInputEl: HTMLInputElement;
 
   // 手动切换视图时置 true，抑制旧视图任务的退场动画（见下方视图切换块）
   let suppressOutro = false;
 
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   let removingRows = false;
+  let activeExitUntil = 0;
 
   function animateTaskSlot(node: HTMLElement, bounds: { from: DOMRect; to: DOMRect }, immediate: boolean) {
-    const duration = immediate || reducedMotion?.matches ? 0 : removingRows ? 160 : mobile ? 0 : 360;
-    return flip(node, bounds, { duration, easing: cubicOut });
+    const duration = immediate || reducedMotion?.matches ? 0 : removingRows ? 160 : mobile ? 0 : 220;
+    return thingsFlip(node, bounds, { duration, easing: quartOut });
   }
 
   function taskRowExit(node: HTMLElement, id: string) {
+    const slot = node.parentElement!;
     if (!store.tasks.get(id)) {
       // Svelte already takes the outgoing slot out of flow for FLIP. Only fade
-      // the removed card; the surviving rows own the movement into its space.
-      const slot = node.parentElement!;
+      // the removed card on the GPU; the surviving rows own the movement into its space.
       slot.classList.add('is-leaving');
       if (!removingRows) {
         removingRows = true;
         void tick().then(() => { removingRows = false; });
       }
+      const duration = suppressOutro || reducedMotion?.matches ? 0 : 90;
+      if (duration > 0) activeExitUntil = Math.max(activeExitUntil, Date.now() + 180);
       return {
-        duration: suppressOutro || reducedMotion?.matches ? 0 : 90,
+        duration,
         css: (t: number) => `opacity: ${t}`,
         tick(t: number) {
           // A fast rollback reuses the same keyed slot mid-outro. Svelte
@@ -156,11 +302,25 @@
       };
     }
     if (suppressOutro || reducedMotion?.matches) return { duration: 0 };
-    const h = node.offsetHeight;
+    // Things 3 勾选/移出动效：纯 GPU opacity + 轻微上移缩放，彻底消除每帧 height 重排卡顿；
+    // 下方余项统一由 thingsFlip 的 translate3d 一次丝滑补位。
+    slot.classList.add('is-leaving');
+    activeExitUntil = Math.max(activeExitUntil, Date.now() + 240);
+    let progressed = false;
     return {
-      duration: 300,
-      easing: cubicOut,
-      css: (t: number) => `opacity: ${t}; height: ${Math.max(0, t * h)}px; overflow: hidden; margin: 0;`,
+      duration: 150,
+      easing: quartOut,
+      css: (t: number, u: number) =>
+        `opacity: ${t}; transform: translate3d(0, ${(u * -3).toFixed(2)}px, 0) scale(${(0.985 + t * 0.015).toFixed(4)});`,
+      tick(t: number) {
+        if (t < 1) {
+          progressed = true;
+          return;
+        }
+        if (!progressed) return;
+        slot.classList.remove('is-leaving');
+        for (const property of ['position', 'width', 'height', 'transform']) slot.style.removeProperty(property);
+      },
     };
   }
 
@@ -168,16 +328,47 @@
   onMount(() => {
     const bump = () => refreshKey++;
     const unsubs = [
-      // A delete acknowledgement repeats the optimistic removal. Refreshing
-      // again would restart the surviving rows' FLIP in mid-animation.
-      store.tasks.on((event: StoreEvent) => { if (event.type !== 'delete') bump(); }),
-      store.projects.on(bump),
-      store.areas.on(bump),
-      store.tags.on(bump),
+      // delete/update/add 是落盘后的确认事件，乐观更新已通过 change 发出；
+      // 跳过冗余确认，且在退场动画播放期间对无可视变化的元数据回读延迟合批，避免中途打断 FLIP。
+      store.tasks.on((event: StoreEvent) => {
+        if (event.type === 'delete' || event.type === 'update' || event.type === 'add') return;
+        if (typeof handleTaskStoreChange === 'function') {
+          handleTaskStoreChange(bump);
+          return;
+        }
+        bump();
+      }),
+      store.projects.on((event: StoreEvent) => {
+        if (event.type === 'delete' || event.type === 'update' || event.type === 'add') return;
+        if (typeof handleEntityStoreChange === 'function') {
+          handleEntityStoreChange(bump);
+          return;
+        }
+        bump();
+      }),
+      store.areas.on((event: StoreEvent) => {
+        if (event.type === 'delete' || event.type === 'update' || event.type === 'add') return;
+        if (typeof handleEntityStoreChange === 'function') {
+          handleEntityStoreChange(bump);
+          return;
+        }
+        bump();
+      }),
+      store.tags.on((event: StoreEvent) => {
+        if (event.type === 'delete' || event.type === 'update' || event.type === 'add') return;
+        if (typeof handleEntityStoreChange === 'function') {
+          handleEntityStoreChange(bump);
+          return;
+        }
+        bump();
+      }),
     ];
     return () => {
       unsubs.forEach((u) => u());
-      document.removeEventListener("mousedown", onHeadingInputOutside);
+      clearHeadingOutsideListener();
+      cancelActiveHeadingDrag?.();
+      cancelActiveFabDrag?.();
+      handleGroupDragEnd();
     };
   });
 
@@ -185,8 +376,191 @@
     tick().then(() => searchInput?.focus());
   }
 
+  // 新建落地微高亮（覆盖手动新建与 AI 面板「添加任务」两种入口）+ 分组增删/折叠动效开关
+  let justCreatedTaskIds = new Set<string>();
+  const justCreatedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let allowGroupBlockMotion = false;
+  let closingCreateForSubmit = false;
+  let createCloseMotionTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastRenderedTaskSig = "";
+  let localCollapsedOverrides: Record<string, boolean> = {};
+  // Only retain groups opened in this view. Initially folded groups stay lazy.
+  let retainedGroups = new Set<string>();
+  let pendingCollapseSaves = 0;
+  let lastEntityVisualSig = "";
+  // Keep the original layout until the motion finishes, including during reversal.
+  type GroupMotion = { group: string; collapsing: boolean; animations: Animation[] };
+  let groupMotion: GroupMotion | null = null;
+
+  function computeViewEntitySignature(): string {
+    let sig = "";
+    for (const p of store.projects.getAll()) {
+      const hs = (p.headings || []).map((h) => `${h.id}:${h.title}:${h.order}`).join(",");
+      sig += `P|${p.id}|${p.name}|${p.status}|${p.areaId ?? ""}|${p.order}|${p.deadline ?? ""}|${p.notes || ""}|${(p.groupOrder || []).join(",")}|${hs};`;
+    }
+    for (const a of store.areas.getAll()) {
+      sig += `A|${a.id}|${a.name}|${a.order}|${a.notes || ""};`;
+    }
+    for (const t of store.tags.getAll()) {
+      sig += `T|${t.id}|${t.name}|${t.color ?? ""}|${t.parentId ?? ""}|${t.order};`;
+    }
+    return sig;
+  }
+
+  $: {
+    void refreshKey;
+    void view;
+    void viewId;
+    lastEntityVisualSig = computeViewEntitySignature();
+  }
+
+  function handleEntityStoreChange(bump: () => void) {
+    const nextSig = computeViewEntitySignature();
+    if (pendingCollapseSaves > 0 && nextSig === lastEntityVisualSig) {
+      // 仅分组折叠状态落盘：本地已即时切换并由 GPU 合成播放动效，跳过全量 refreshKey++ 避免中途重算与掉帧
+      return;
+    }
+    lastEntityVisualSig = nextSig;
+    if (pendingCollapseSaves === 0 && Object.keys(localCollapsedOverrides).length > 0) {
+      localCollapsedOverrides = {};
+    }
+    bump();
+  }
+
+  function cancelAllGroupMotion() {
+    const motion = groupMotion;
+    if (!motion) return;
+    groupMotion = null;
+    for (const anim of motion.animations) anim.cancel();
+    if (motion.collapsing) groupBodyRefs[motion.group]?.style.removeProperty("max-height");
+  }
+
+  function collectFollowingGroupSiblings(group: string, bottom: number): GroupSiblingSnapshot[] {
+    const keys = [...groupedTasks.keys()];
+    const idx = keys.indexOf(group);
+    if (idx < 0) return [];
+    const siblings: GroupSiblingSnapshot[] = [];
+    for (let i = idx + 1; i < keys.length; i++) {
+      const el = groupBlockRefs[keys[i]];
+      if (!el) continue;
+      const fromTop = el.getBoundingClientRect().top;
+      // Groups are in vertical order. Stop once even the final position is offscreen.
+      if (fromTop > bottom) break;
+      siblings.push({ el, fromTop });
+    }
+    return siblings;
+  }
+
+  function computeTaskListSignature(list: Task[]): string {
+    let sig = "";
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      sig += `${t.id}|${t.status}|${t.title}|${t.startDate ?? ""}|${t.deadline ?? ""}|${t.someday ? 1 : 0}|${t.projectId ?? ""}|${t.areaId ?? ""}|${t.headingId ?? ""}|${t.order}|${t.notes.length}|${(t.tags || []).join(",")};`;
+    }
+    return sig;
+  }
+
+  $: lastRenderedTaskSig = computeTaskListSignature(sortedTasks);
+
+  function handleTaskStoreChange(bump: () => void) {
+    const remaining = activeExitUntil - Date.now();
+    if (remaining > 0) {
+      // 若数据库回读仅补齐已退出任务的 completedDate 等隐藏字段、当前视图可见行完全没变，
+      // 则等当前 220ms GPU 补位动画完成后再刷新，杜绝动画播到一半被强行打断卡顿。
+      const liveBase = getTasks(view, viewId, searchQuery, refreshKey, store.tasks.count, selectedAreaProjectId);
+      const liveFiltered = isTagFilterableView(view)
+        ? filterTasksByViewOption(liveBase, effectiveViewFilterKey, store.projects.getAll())
+        : liveBase;
+      const liveSorted = (view === 'anytime' || view === 'tag' || view === 'project' || view === 'area')
+        ? liveFiltered
+        : sortTasks(liveFiltered);
+      if (computeTaskListSignature(liveSorted) === lastRenderedTaskSig) {
+        if (deferredRefreshTimer !== null) clearTimeout(deferredRefreshTimer);
+        deferredRefreshTimer = setTimeout(() => {
+          deferredRefreshTimer = null;
+          bump();
+        }, Math.min(260, remaining + 24));
+        return;
+      }
+    }
+    if (deferredRefreshTimer !== null) {
+      clearTimeout(deferredRefreshTimer);
+      deferredRefreshTimer = null;
+    }
+    bump();
+  }
+
+  function clearJustCreatedTasks() {
+    for (const timer of justCreatedTimers.values()) clearTimeout(timer);
+    justCreatedTimers.clear();
+    if (justCreatedTaskIds.size) justCreatedTaskIds = new Set();
+  }
+
+  function markTaskJustCreated(id?: string) {
+    if (!id) return;
+    const prev = justCreatedTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const next = new Set(justCreatedTaskIds);
+    next.add(id);
+    justCreatedTaskIds = next;
+    const timer = setTimeout(() => {
+      justCreatedTimers.delete(id);
+      const updated = new Set(justCreatedTaskIds);
+      updated.delete(id);
+      justCreatedTaskIds = updated;
+    }, 760);
+    justCreatedTimers.set(id, timer);
+  }
+
+  onMount(() => {
+    const frame = requestAnimationFrame(() => { allowGroupBlockMotion = true; });
+    const onExternalTaskCreated = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: string }>).detail?.id;
+      if (id) markTaskJustCreated(id);
+    };
+    window.addEventListener("things-task-created", onExternalTaskCreated);
+    return () => {
+      cancelAnimationFrame(frame);
+      rowObserver?.disconnect();
+      if (createCloseMotionTimer !== null) {
+        clearTimeout(createCloseMotionTimer);
+        createCloseMotionTimer = null;
+      }
+      if (deferredRefreshTimer !== null) {
+        clearTimeout(deferredRefreshTimer);
+        deferredRefreshTimer = null;
+      }
+      window.removeEventListener("things-task-created", onExternalTaskCreated);
+      clearJustCreatedTasks();
+      cancelAllGroupMotion();
+    };
+  });
+
   // 根据视图获取任务列表 - 使用响应式声明确保视图切换时刷新
-  $: tasks = getTasks(view, viewId, searchQuery, refreshKey, store.tasks.count, selectedAreaProjectId);
+  $: baseTasks = getTasks(view, viewId, searchQuery, refreshKey, store.tasks.count, selectedAreaProjectId);
+  $: viewFilterOptions = getViewFilterOptions(view, baseTasks, refreshKey);
+  $: viewScopeOptions = viewFilterOptions.filter((option) => option.kind !== "tag");
+  $: viewTagOptions = viewFilterOptions.filter((option) => option.kind === "tag");
+  $: if (selectedViewFilterKey && !resolveSelectedViewFilterKey(selectedViewFilterKey, viewFilterOptions)) {
+    selectedViewFilterKey = undefined;
+  }
+  $: effectiveViewFilterKey = resolveSelectedViewFilterKey(selectedViewFilterKey, viewFilterOptions);
+  $: tasks = isTagFilterableView(view)
+    ? filterTasksByViewOption(baseTasks, effectiveViewFilterKey, store.projects.getAll())
+    : baseTasks;
+  $: createFilterPreset = getViewFilterCreatePreset(view, effectiveViewFilterKey);
+  $: filterMeasureKey = `${view}:${viewId || ""}:${areaProjects.map((p) => p.id + p.name).join(",")}:${viewFilterOptions.map((o) => o.key + o.name).join(",")}:${selectedAreaProjectId || ""}:${effectiveViewFilterKey || ""}:${mobile}`;
+
+  function getViewFilterOptions(v: ViewType, list: Task[], _key: number) {
+    return isTagFilterableView(v)
+      ? collectViewFilterOptions(list, {
+          projects: store.projects.getAll(),
+          areas: store.areas.getAll(),
+          tags: store.tags.getAll(),
+        })
+      : [];
+  }
 
   // 随时视图排序逻辑（也用于标签/项目/区域视图）
   // 顺序：今天白天⭐️ → 今晚🌙 → 其他有日期（升序） → 无日期（保留order） → 已完成沉底
@@ -361,6 +735,11 @@
       // 不同项目/标签可能复用相同任务 id；视图切换时若保留 FLIP，
       // Svelte 会把它们误判为同一列表中的重排，产生“已完成任务再次插入”的动画。
       suppressTaskLayoutMotion = true;
+      allowGroupBlockMotion = false;
+      localCollapsedOverrides = {};
+      retainedGroups = new Set();
+      cancelAllGroupMotion();
+      clearJustCreatedTasks();
       // 切换侧边栏视图时关闭当前视图的临时编辑态，避免新建卡片被带到新页面。
       showCreateForm = false;
       createTarget = null;
@@ -370,11 +749,17 @@
       editingHeadingId = null;
       headingDraft = "";
       selectedAreaProjectId = undefined;
-      document.removeEventListener("mousedown", onHeadingInputOutside);
+      selectedViewFilterKey = undefined;
+      filterBarExpanded = false;
+      isListScrolled = false;
+      clearHeadingOutsideListener();
       if (itemsEl) itemsEl.scrollTop = 0;
       tick().then(() => {
         suppressOutro = false;
-        requestAnimationFrame(() => { suppressTaskLayoutMotion = false; });
+        requestAnimationFrame(() => {
+          suppressTaskLayoutMotion = false;
+          allowGroupBlockMotion = true;
+        });
       });
     }
   }
@@ -558,18 +943,65 @@
   }
 
   // —— 项目标题分组管理 ——
+  let headingOutsideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHeadingOutsideListener() {
+    if (headingOutsideTimer !== null) {
+      clearTimeout(headingOutsideTimer);
+      headingOutsideTimer = null;
+    }
+    document.removeEventListener("mousedown", onHeadingInputOutside);
+  }
+
+  function armHeadingOutsideListener() {
+    clearHeadingOutsideListener();
+    headingOutsideTimer = setTimeout(() => {
+      headingOutsideTimer = null;
+      if (editingHeadingId || addingHeading) {
+        document.addEventListener("mousedown", onHeadingInputOutside);
+      }
+    }, 0);
+  }
+
   function startHeadingRename(heading?: { id: string; title: string }) {
     if (!heading) return;
     editingHeadingId = heading.id;
     headingDraft = heading.title;
     // 点输入框以外即提交收起——不能只靠 blur：任务卡片 mousedown preventDefault 会吞掉失焦
-    setTimeout(() => document.addEventListener("mousedown", onHeadingInputOutside), 0);
+    armHeadingOutsideListener();
+    tick().then(() => {
+      headingEditInputEl?.focus();
+      headingEditInputEl?.select();
+    });
+  }
+
+  function escapeHeadingHtml(value: string): string {
+    return value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function confirmRemoveHeading(projectId: string, headingId: string, title: string) {
+    const count = sortedTasks.filter((t) => t.headingId === headingId).length;
+    const body = `确定删除分组「${escapeHeadingHtml(title)}」吗？` +
+      (count > 0 ? `<br><br>分组内的 ${count} 个任务将移入「进行中」，不会删除任务。` : "");
+    siyuanConfirm("删除标题分组", body, async (dialog) => {
+      dialog?.destroy?.();
+      try {
+        await removeHeading(projectId, headingId);
+      } catch (error) {
+        showMessage(`删除分组失败：${(error as Error).message}`, 5000, "error");
+      }
+    });
   }
 
   function startAddHeading() {
     addingHeading = true;
     headingDraft = "";
-    setTimeout(() => document.addEventListener("mousedown", onHeadingInputOutside), 0);
+    armHeadingOutsideListener();
     // 输入框渲染在项目内容最上方，只需等待 DOM 挂载后聚焦。
     tick().then(() => headingAddInputEl?.focus());
   }
@@ -577,7 +1009,7 @@
   function onHeadingInputOutside(e: MouseEvent) {
     const target = e.target as HTMLElement;
     if (target.closest(".task-list__heading-input")) return; // 点输入框自身：保持编辑
-    document.removeEventListener("mousedown", onHeadingInputOutside);
+    clearHeadingOutsideListener();
     if (editingHeadingId && projectObj) {
       commitHeadingRename(projectObj.id, editingHeadingId);
     } else if (addingHeading) {
@@ -587,6 +1019,7 @@
   }
 
   async function commitHeadingRename(projectId: string, headingId: string) {
+    clearHeadingOutsideListener();
     const title = headingDraft.trim();
     // 先清空状态再写库：输入框卸载触发的 blur 会再调一次，状态已空即为空操作，不会重复改名
     headingDraft = "";
@@ -597,17 +1030,12 @@
   }
 
   async function removeHeading(projectId: string, headingId: string) {
-    // 组内任务回到未分组（批量一次提交），再删标题
-    const members = sortedTasks.filter((t) => t.headingId === headingId);
-    if (members.length) {
-      await store.tasks.updateTasksBatch(
-        members.map((t) => ({ id: t.id, changes: { headingId: undefined } })),
-      );
-    }
-    await store.projects.deleteHeading(projectId, headingId);
+    // 同帧触发任务回到未分组与删除标题的乐观更新，底层合并为单次多集合原子事务落盘
+    await store.deleteHeadingCascade(projectId, headingId);
   }
 
   async function commitAddHeading() {
+    clearHeadingOutsideListener();
     const title = headingDraft.trim();
     // 先清空状态再写库：blur 重复触发即为空操作，不会重复建分组
     addingHeading = false;
@@ -617,87 +1045,324 @@
     }
   }
 
-  // —— 分组折叠：真实标题写入 heading.collapsed；进行中/已完成写入所属实体 ——
+  // —— 分组折叠：本地即时响应 + GPU 合成折叠动效，真实标题写入 heading.collapsed，进行中/已完成写入所属实体 ——
 
-  function isGroupCollapsed(group: string): boolean {
+  function isGroupCollapsed(
+    group: string,
+    overrides: Record<string, boolean> = localCollapsedOverrides,
+    project: Project | undefined = projectObj,
+    area = areaObj,
+    tag = tagObj,
+  ): boolean {
     if (!viewId) return false;
+    if (Object.prototype.hasOwnProperty.call(overrides, group)) {
+      return !!overrides[group];
+    }
     if (view === "project" && group !== "none" && group !== COMPLETED_GROUP) {
-      return !!projectObj?.headings.find((heading) => heading.id === group)?.collapsed;
+      return !!project?.headings.find((heading) => heading.id === group)?.collapsed;
     }
     const stateKey = group === COMPLETED_GROUP ? "completed" : "active";
-    if (view === "project") return !!projectObj?.collapsedGroups?.[stateKey];
-    if (view === "area") return !!areaObj?.collapsedGroups?.[stateKey];
-    if (view === "tag") return !!store.tags.get(viewId)?.collapsedGroups?.[stateKey];
+    if (view === "project") return !!project?.collapsedGroups?.[stateKey];
+    if (view === "area") return !!area?.collapsedGroups?.[stateKey];
+    if (view === "tag") return !!(tag ?? store.tags.get(viewId))?.collapsedGroups?.[stateKey];
     return false;
+  }
+
+  function startGroupMotion(group: string, collapsing: boolean) {
+    const enabled = !suppressOutro && allowGroupBlockMotion && !reducedMotion?.matches && !!itemsEl;
+    const active = groupMotion;
+    if (enabled && active?.group === group && active.animations[0]?.playState === "running") {
+      for (const animation of active.animations) animation.reverse();
+      return;
+    }
+    cancelAllGroupMotion();
+    if (!enabled) return;
+
+    const viewport = itemsEl.getBoundingClientRect();
+    const body = groupBodyRefs[group];
+    const rect = collapsing ? body?.getBoundingClientRect() : undefined;
+    const visibleH = rect
+      ? Math.min(rect.height, Math.max(0, viewport.bottom - Math.max(viewport.top, rect.top)) + 72)
+      : 0;
+    if (collapsing && visibleH < 2) return;
+    const siblings = collectFollowingGroupSiblings(group, viewport.bottom + (rect?.height ?? 0) + 72);
+    const scrollBefore = itemsEl.scrollTop;
+    const shift = rect && scrollBefore > 0
+      ? groupScrollShift(scrollBefore, itemsEl.scrollHeight, itemsEl.clientHeight, rect.height)
+      : 0;
+    const leading: HTMLElement[] = [];
+    if (shift > 0) {
+      // Include the heading itself and the rows coming into view from above.
+      let el: Element | null = groupBlockRefs[group];
+      while (el instanceof HTMLElement && el.getBoundingClientRect().bottom >= viewport.top - shift) {
+        leading.push(el);
+        el = el.previousElementSibling;
+      }
+      itemsEl.scrollTop = scrollBefore - shift;
+    }
+    if (collapsing) body.style.maxHeight = `${Math.ceil(visibleH)}px`;
+
+    const motion: GroupMotion = { group, collapsing, animations: [] };
+    groupMotion = motion;
+    void tick().then(() => {
+      if (groupMotion !== motion) return;
+      const liveBody = groupBodyRefs[group];
+      if (!liveBody) return cancelAllGroupMotion();
+      motion.animations = collapsing
+        ? animateGroupCollapse(liveBody, visibleH, siblings, { leading, scrollShift: scrollBefore - itemsEl.scrollTop })
+        : animateGroupExpand(liveBody, siblings, { viewportTop: viewport.top, viewportBottom: viewport.bottom });
+      const primary = motion.animations[0];
+      if (!primary) return cancelAllGroupMotion();
+      const finish = () => {
+        if (groupMotion !== motion) return;
+        const reversed = shift > 0 && !isGroupCollapsed(group);
+        cancelAllGroupMotion();
+        if (reversed) void tick().then(() => {
+          if (itemsEl && !groupMotion && groupBodyRefs[group] === liveBody) itemsEl.scrollTop = scrollBefore;
+        });
+      };
+      void primary.finished.then(finish, finish);
+    });
   }
 
   async function toggleGroupCollapse(group: string) {
     if (!viewId) return;
-    if (view === "project" && group !== "none" && group !== COMPLETED_GROUP) {
-      const heading = projectObj?.headings.find((item) => item.id === group);
-      if (heading) await store.projects.setHeadingCollapsed(viewId, group, !heading.collapsed);
-      return;
-    }
-
-    const stateKey = group === COMPLETED_GROUP ? "completed" : "active";
+    const targetView = view;
+    const targetViewId = viewId;
     const collapsed = !isGroupCollapsed(group);
-    if (view === "project" && projectObj) {
-      await store.projects.updateProject(viewId, { collapsedGroups: { ...(projectObj.collapsedGroups || {}), [stateKey]: collapsed } });
-    } else if (view === "area" && areaObj) {
-      await store.areas.updateArea(viewId, { collapsedGroups: { ...(areaObj.collapsedGroups || {}), [stateKey]: collapsed } });
-    } else if (view === "tag") {
-      const tag = store.tags.get(viewId);
-      if (tag) await store.tags.updateTag(viewId, { collapsedGroups: { ...(tag.collapsedGroups || {}), [stateKey]: collapsed } });
+    if (collapsed) {
+      // Editors rely on destroy for draft persistence and popup cleanup.
+      const editing = groupBodyRefs[group]?.querySelector(".task-card.is-expanded, .task-card.is-swipe-selected, .task-list__create-slot");
+      const retained = new Set(retainedGroups);
+      if (editing) retained.delete(group);
+      else retained.add(group);
+      retainedGroups = retained;
+    }
+    startGroupMotion(group, collapsed);
+    localCollapsedOverrides = { ...localCollapsedOverrides, [group]: collapsed };
+
+    pendingCollapseSaves += 1;
+    try {
+      if (targetView === "project" && group !== "none" && group !== COMPLETED_GROUP) {
+        const currentProject = store.projects.get(targetViewId);
+        const heading = currentProject?.headings.find((item) => item.id === group);
+        if (heading) await store.projects.setHeadingCollapsed(targetViewId, group, collapsed);
+        return;
+      }
+
+      const stateKey = group === COMPLETED_GROUP ? "completed" : "active";
+      if (targetView === "project") {
+        const currentProject = store.projects.get(targetViewId);
+        if (currentProject) {
+          await store.projects.updateProject(targetViewId, {
+            collapsedGroups: { ...(currentProject.collapsedGroups || {}), [stateKey]: collapsed },
+          });
+        }
+      } else if (targetView === "area") {
+        const currentArea = store.areas.get(targetViewId);
+        if (currentArea) {
+          await store.areas.updateArea(targetViewId, {
+            collapsedGroups: { ...(currentArea.collapsedGroups || {}), [stateKey]: collapsed },
+          });
+        }
+      } else if (targetView === "tag") {
+        const tag = store.tags.get(targetViewId);
+        if (tag) {
+          await store.tags.updateTag(targetViewId, {
+            collapsedGroups: { ...(tag.collapsedGroups || {}), [stateKey]: collapsed },
+          });
+        }
+      }
+    } catch (error) {
+      if (view === targetView && viewId === targetViewId && localCollapsedOverrides[group] === collapsed) {
+        if (groupMotion?.group === group) cancelAllGroupMotion();
+        const next = { ...localCollapsedOverrides };
+        delete next[group];
+        localCollapsedOverrides = next;
+        refreshKey++;
+      }
+      showMessage(`折叠状态保存失败：${(error as Error).message}`, 5000, "error");
+    } finally {
+      pendingCollapseSaves = Math.max(0, pendingCollapseSaves - 1);
     }
   }
 
-  // —— 标题分组拖拽排序（HTML5 DnD；任务拖拽走 DragSort 的鼠标模拟，二者互不影响） ——
+  // —— 标题分组拖拽排序（指针驱动：5px 阈值区分折叠点击与拖动 + GPU 幽灵 + 分组边界指引线 + 边缘自动滚动） ——
   let headingDragId: string | null = null;
-  let headingDropTarget: { id: string; pos: "before" | "after" } | null = null;
+  let headingJustDragged = false;
+  let cancelActiveHeadingDrag: (() => void) | null = null;
 
-  function handleHeadingDragStart(e: DragEvent, group: string) {
-    if (group === COMPLETED_GROUP || editingHeadingId === group) return;
-    headingDragId = group;
-    e.dataTransfer?.setData("text/plain", group); // Firefox 需要 setData 才会启动拖拽
-    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-  }
+  function handleHeadingMouseDown(e: MouseEvent, group: string) {
+    if (mobile || e.button !== 0 || group === COMPLETED_GROUP || editingHeadingId === group || !itemsEl) return;
+    const target = e.target as HTMLElement;
+    if (target.closest(".task-list__heading-edit") || target.closest(".task-list__heading-del") || target.closest(".task-list__heading-input")) return;
+    const headingEl = e.currentTarget as HTMLElement;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = headingEl.getBoundingClientRect();
 
-  function handleHeadingDragOver(e: DragEvent, group: string) {
-    if (group === COMPLETED_GROUP || !headingDragId || headingDragId === group) return;
-    e.preventDefault();
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const pos = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-    if (headingDropTarget?.id !== group || headingDropTarget?.pos !== pos) {
-      headingDropTarget = { id: group, pos };
-    }
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-  }
+    const groupKeys = [...groupedTasks.keys()].filter((id) => id !== COMPLETED_GROUP);
+    if (groupKeys.length < 2) return;
 
-  async function handleHeadingDrop(e: DragEvent, group: string) {
-    if (group === COMPLETED_GROUP || !headingDragId || headingDragId === group) return;
-    e.preventDefault();
-    e.stopPropagation();
+    let dragging = false;
+    let finished = false;
+    let ghost: HTMLElement | null = null;
+    let indicator: HTMLElement | null = null;
+    let dropSlot: { id: string; pos: "before" | "after" } | null = null;
+    let lastX = startX;
+    let lastY = startY;
+    let scrollRaf = 0;
 
-    const dragId = headingDragId;
-    // drop 可能被组内任务元素命中，直接用当前分组块重新计算落点，
-    // 不依赖最后一次 dragover 状态，确保有任务的分组也能稳定接收拖放。
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const target = {
-      id: group,
-      pos: e.clientY < rect.top + rect.height / 2 ? "before" as const : "after" as const,
+    const computeDropTarget = (clientY: number) => {
+      const blocks = groupKeys
+        .map((key) => ({ key, el: groupBlockRefs[key] }))
+        .filter((item): item is { key: string; el: HTMLElement } => !!item.el);
+      if (!blocks.length || !itemsEl) return null;
+
+      const listRect = itemsEl.getBoundingClientRect();
+      // 将指针落到各个分组块的实际上下边界之间，避免大分组中部跳转突兀
+      for (let i = 0; i < blocks.length; i++) {
+        const r = blocks[i].el.getBoundingClientRect();
+        const mid = r.top + r.height / 2;
+        if (clientY < mid) {
+          const y = i === 0
+            ? r.top - listRect.top + itemsEl.scrollTop - 6
+            : (blocks[i - 1].el.getBoundingClientRect().bottom + r.top) / 2 - listRect.top + itemsEl.scrollTop;
+          return { id: blocks[i].key, pos: "before" as const, indicatorTop: Math.max(4, y) };
+        }
+      }
+      const last = blocks[blocks.length - 1];
+      const lastRect = last.el.getBoundingClientRect();
+      return {
+        id: last.key,
+        pos: "after" as const,
+        indicatorTop: lastRect.bottom - listRect.top + itemsEl.scrollTop + 6,
+      };
     };
-    headingDragId = null;
-    headingDropTarget = null;
-    if (!projectObj || !viewId || !dragId) return;
 
-    const groups = [...groupedTasks.keys()].filter((id) => id !== COMPLETED_GROUP);
-    const nextGroups = moveProjectGroup(groups, dragId, target.id, target.pos);
-    await store.projects.reorderHeadings(viewId, nextGroups);
-  }
+    const updatePointer = (clientX: number, clientY: number) => {
+      if (!ghost) return;
+      ghost.style.transform = `translate3d(${clientX - startX}px, ${clientY - startY}px, 0) scale(1.015)`;
+      const resolved = computeDropTarget(clientY);
+      if (resolved && indicator) {
+        dropSlot = { id: resolved.id, pos: resolved.pos };
+        indicator.style.top = `${Math.round(resolved.indicatorTop)}px`;
+        indicator.style.display = "";
+      }
+    };
 
-  function handleHeadingDragEnd() {
-    headingDragId = null;
-    headingDropTarget = null;
+    const stopScroll = () => {
+      if (scrollRaf) {
+        window.cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
+    };
+
+    const tickScroll = () => {
+      if (!dragging || finished || !itemsEl) { scrollRaf = 0; return; }
+      const sRect = itemsEl.getBoundingClientRect();
+      const edge = 56;
+      let delta = 0;
+      if (lastY < sRect.top + edge && itemsEl.scrollTop > 0) {
+        delta = -Math.ceil(4 + Math.min(1, (sRect.top + edge - lastY) / edge) * 14);
+      } else if (lastY > sRect.bottom - edge && itemsEl.scrollTop + itemsEl.clientHeight < itemsEl.scrollHeight) {
+        delta = Math.ceil(4 + Math.min(1, (lastY - (sRect.bottom - edge)) / edge) * 14);
+      }
+      if (delta !== 0) {
+        itemsEl.scrollTop += delta;
+        updatePointer(lastX, lastY);
+        scrollRaf = window.requestAnimationFrame(tickScroll);
+      } else {
+        scrollRaf = 0;
+      }
+    };
+
+    const cleanup = () => {
+      stopScroll();
+      document.body.classList.remove("things-is-dragging");
+      ghost?.remove();
+      indicator?.remove();
+      ghost = null;
+      indicator = null;
+      headingDragId = null;
+    };
+
+    const detach = () => {
+      if (cancelActiveHeadingDrag === onCancel) cancelActiveHeadingDrag = null;
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onCancel);
+    };
+
+    const onCancel = () => {
+      if (finished) return;
+      finished = true;
+      detach();
+      if (dragging) cleanup();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") { ev.preventDefault(); onCancel(); }
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (finished) return;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+        dragging = true;
+        headingDragId = group;
+        window.getSelection()?.removeAllRanges();
+
+        ghost = document.createElement("div");
+        ghost.className = "things-drag-ghost task-list__heading-ghost";
+        const toggle = headingEl.querySelector(".task-list__heading-toggle");
+        if (toggle) ghost.appendChild(toggle.cloneNode(true));
+        ghost.style.left = `${rect.left}px`;
+        ghost.style.top = `${rect.top}px`;
+        ghost.style.minWidth = `${Math.min(Math.max(rect.width, 140), 280)}px`;
+        ghost.style.transform = "translate3d(0, 0, 0) scale(1.015)";
+        document.body.appendChild(ghost);
+        document.body.classList.add("things-is-dragging");
+
+        indicator = document.createElement("div");
+        indicator.className = "things-drag-indicator task-list__heading-indicator";
+        itemsEl.appendChild(indicator);
+      }
+      updatePointer(ev.clientX, ev.clientY);
+      if (!scrollRaf) scrollRaf = window.requestAnimationFrame(tickScroll);
+    };
+
+    const onUp = async (ev: MouseEvent) => {
+      if (finished) return;
+      finished = true;
+      detach();
+      if (!dragging) return;
+
+      headingJustDragged = true;
+      window.setTimeout(() => { headingJustDragged = false; }, 0);
+
+      updatePointer(ev.clientX, ev.clientY);
+      const targetSlot = dropSlot;
+      cleanup();
+
+      if (!targetSlot || !projectObj || !viewId) return;
+      const nextGroups = moveProjectGroup(groupKeys, group, targetSlot.id, targetSlot.pos);
+      if (nextGroups.every((id, i) => id === groupKeys[i])) return;
+      try {
+        await store.projects.reorderHeadings(viewId, nextGroups);
+      } catch (error) {
+        showMessage(`分组排序保存失败：${(error as Error).message}`, 5000, "error");
+      }
+    };
+
+    cancelActiveHeadingDrag = onCancel;
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onCancel);
   }
 
   async function moveHeadingOnMobile(group: string, delta: -1 | 1, event: MouseEvent) {
@@ -708,20 +1373,37 @@
     const target = index + delta;
     if (index < 0 || target < 0 || target >= groups.length) return;
     [groups[index], groups[target]] = [groups[target], groups[index]];
-    await store.projects.reorderHeadings(viewId, groups);
+    try {
+      await store.projects.reorderHeadings(viewId, groups);
+    } catch (error) {
+      showMessage(`分组排序保存失败：${(error as Error).message}`, 5000, "error");
+    }
   }
 
-  function closeCreateFormWithoutTaskMotion() {
+  function closeCreateFormWithoutTaskMotion(forSubmit = false) {
+    closingCreateForSubmit = forSubmit;
     suppressTaskLayoutMotion = true;
     showCreateForm = false;
     createTarget = null;
     createDestView = undefined;
     createDestViewId = undefined;
-    tick().then(() => requestAnimationFrame(() => { suppressTaskLayoutMotion = false; }));
+    if (createCloseMotionTimer !== null) clearTimeout(createCloseMotionTimer);
+    if (forSubmit) {
+      tick().then(() => requestAnimationFrame(() => {
+        suppressTaskLayoutMotion = false;
+        closingCreateForSubmit = false;
+      }));
+    } else {
+      // 取消创建卡时平滑收起 140ms；期间保持 suppressTaskLayoutMotion，避免余项双重 FLIP 拖影
+      createCloseMotionTimer = setTimeout(() => {
+        createCloseMotionTimer = null;
+        suppressTaskLayoutMotion = false;
+      }, 170);
+    }
   }
 
   function handleCancelCreate() {
-    closeCreateFormWithoutTaskMotion();
+    closeCreateFormWithoutTaskMotion(false);
   }
 
   // 创建卡片的目标视图上下文（显式携带，不从渲染状态推断——
@@ -755,7 +1437,7 @@
       .filter(([group, el]) => group !== COMPLETED_GROUP && !!el)
       .map(([group, el]) => {
         const rect = el.getBoundingClientRect();
-        const rows = Array.from(el.querySelectorAll(".task-list__item-wrapper")).map((row) => {
+        const rows = Array.from(el.querySelectorAll(visibleRows)).map((row) => {
           const rowRect = row.getBoundingClientRect();
           return { top: rowRect.top, bottom: rowRect.bottom };
         });
@@ -767,7 +1449,7 @@
 
   async function openCreateAtCurrentPosition(dest: { view: ViewType; viewId?: string }) {
     const target = getViewportCreateTarget(dest.view);
-    if (target && isGroupCollapsed(target.group)) await toggleGroupCollapse(target.group);
+    if (target && isGroupCollapsed(target.group)) void toggleGroupCollapse(target.group);
     openCreate(target, dest);
     await tick();
     if (mobile && !target && itemsEl) itemsEl.scrollTop = 0;
@@ -811,7 +1493,8 @@
     const useSlot = target && peers?.length && destView === view &&
       groupTasks([group[0]], view, viewId).get(target.group)?.length;
     const orderPatches = useSlot ? placeCreatedTask(displayOrder(peers, view), target.index, group, orderBucket(view)) : [];
-    closeCreateFormWithoutTaskMotion();
+    if (typeof markTaskJustCreated === 'function') markTaskJustCreated(group[0]?.id);
+    closeCreateFormWithoutTaskMotion(true);
     return saveSubmission({ group, destView, orderPatches });
   }
 
@@ -851,10 +1534,10 @@
     return clientY >= r.top && clientY <= r.bottom && (clientX === undefined || clientX >= r.left && clientX <= r.right);
   }
 
-  function trackDragOver(e: MouseEvent) {
+  function trackDragOver(e: { clientX: number; clientY: number }) {
     let over: string | null = null;
     for (const key of Object.keys(dragSortRefs)) {
-      if (key === COMPLETED_GROUP) continue;
+      if (key === COMPLETED_GROUP || isGroupCollapsed(key)) continue;
       if (blockContains(key, e.clientY, e.clientX)) {
         over = key;
         break;
@@ -888,7 +1571,7 @@
   function handleGroupDragEnd() {
     // 清理所有分组可能残留的避让位移与指引线（源组位移由 DragSort cleanup 处理，目标组在这里）
     for (const key of Object.keys(dragSortRefs)) {
-      dragSortRefs[key]?.clearGap();
+      dragSortRefs[key]?.clearGap(true);
     }
     dragFromGroup = null;
     dragOverGroup = null;
@@ -911,7 +1594,7 @@
 
     // 其余：列表内跨组落点
     for (const key of Object.keys(dragSortRefs)) {
-      if (key === COMPLETED_GROUP || key === fromGroup || !blockContains(key, clientY, clientX)) continue;
+      if (key === COMPLETED_GROUP || key === fromGroup || isGroupCollapsed(key) || !blockContains(key, clientY, clientX)) continue;
       const toIndex = dragSortRefs[key] ? dragSortRefs[key].computeInsertIndex(clientY) : 0;
       void commitTaskDrop(() => moveTaskToGroup(id, key, toIndex));
       return;
@@ -961,7 +1644,7 @@
         break;
       }
       case "inbox":
-        changes = { someday: false, startDate: undefined, projectId: undefined, areaId: undefined };
+        changes = { someday: false, startDate: undefined, projectId: undefined, areaId: undefined, headingId: undefined };
         toast = "已移到收件箱";
         break;
       case "anytime":
@@ -974,13 +1657,13 @@
         break;
       case "project":
         if (targetId) {
-          changes = { projectId: targetId, someday: false };
+          changes = { projectId: targetId, areaId: undefined, headingId: undefined, someday: false };
           toast = "已移到项目";
         }
         break;
       case "area":
         if (targetId) {
-          changes = { areaId: targetId, someday: false };
+          changes = { areaId: targetId, projectId: undefined, headingId: undefined, someday: false };
           toast = "已移到区域";
         }
         break;
@@ -1031,7 +1714,7 @@
       return;
     }
 
-    const targetMembers = groupedTasks.get(toGroup) || [];
+    const targetMembers = displayOrder(groupedTasks.get(toGroup) || [], view);
     const newSeq = [...targetMembers];
     newSeq.splice(toIndex, 0, task);
     const affected = new Set([...targetMembers.map((t) => t.id), task.id]);
@@ -1049,13 +1732,15 @@
   // —— 悬浮 + 按钮：点击=当前视图新建；按住可拖到侧边栏视图 / 任务列表，松手即在对应视图新建 ——
   let fabBtnEl: HTMLButtonElement;
   let aiFabBtnEl: HTMLButtonElement;
+  let cancelActiveFabDrag: (() => void) | null = null;
+  const fabReboundTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 
-  // 允许新建任务的侧边栏落点（排除日志/总览页；项目/区域/标签须有具体 id）
+  // 允许新建任务的侧边栏落点（排除日志/总览页/标签/搜索；项目/区域须有具体 id）
   function isCreatableNav(nav: HTMLElement): boolean {
     const view = nav.dataset.view;
     if (!view) return false;
-    // 日志、各类总览页、标签视图都不作为拖拽新建落点（标签不承载新建任务）
-    if (view === "log" || view === "projects" || view === "areas" || view === "tags" || view === "tag") return false;
+    // 日志、各类总览页、标签视图与搜索都不作为拖拽新建落点
+    if (view === "log" || view === "projects" || view === "areas" || view === "tags" || view === "tag" || view === "search") return false;
     if (view === "project" || view === "area") return !!nav.dataset.id;
     return true; // inbox/today/upcoming/anytime/someday
   }
@@ -1074,6 +1759,13 @@
     const startPoint = 'touches' in e ? e.touches[0] : e;
     if (!startPoint) return;
     e.preventDefault();
+    const pendingRebound = fabReboundTimers.get(fab);
+    if (pendingRebound) {
+      clearTimeout(pendingRebound);
+      fabReboundTimers.delete(fab);
+      fab.style.cssText = "";
+      fab.classList.remove("is-dragging");
+    }
     const startX = startPoint.clientX;
     const startY = startPoint.clientY;
     const touchInteraction = 'touches' in e;
@@ -1092,7 +1784,7 @@
       for (const [gk, el] of entries) {
         const r = el.getBoundingClientRect();
         if (cursorY >= r.top && cursorY <= r.bottom) {
-          const rows = Array.from(el.querySelectorAll(".task-list__item-wrapper"));
+          const rows = Array.from(el.querySelectorAll(visibleRows));
           let idx = rows.length;
           for (let i = 0; i < rows.length; i++) {
             const rc = rows[i].getBoundingClientRect();
@@ -1104,7 +1796,7 @@
       // 兜底：在所有分组之上 → 第一分组最前；在所有分组之下 → 最后分组末尾
       if (cursorY < entries[0][1].getBoundingClientRect().top) return { group: entries[0][0], index: 0 };
       const last = entries[entries.length - 1];
-      return { group: last[0], index: last[1].querySelectorAll(".task-list__item-wrapper").length };
+      return { group: last[0], index: last[1].querySelectorAll(visibleRows).length };
     };
 
     const clearNav = () => {
@@ -1124,9 +1816,9 @@
     // 保证计划视图里每个日期/月份组（含空组）都有提示。移动带过渡动画。
     const moveIndicator = (cursorY: number) => {
       if (!itemsEl) return;
-      const rows = Array.from(itemsEl.querySelectorAll(".task-list__item-wrapper")) as HTMLElement[];
+      const rows = Array.from(itemsEl.querySelectorAll<HTMLElement>(visibleRows));
       const box = itemsEl.getBoundingClientRect();
-      const horizontalInset = mobile ? 12 : 72;
+      const horizontalInset = mobile ? 12 : (parseFloat(getComputedStyle(itemsEl).paddingLeft) || 48);
       const left = box.left + horizontalInset;
       const width = Math.max(40, box.width - horizontalInset * 2);
       const minTop = box.top + 16;
@@ -1209,12 +1901,18 @@
       }
     };
 
+    let finished = false;
     const finish = (cancelled = false) => {
+      if (finished) return;
+      finished = true;
+      if (cancelActiveFabDrag === onCancel) cancelActiveFabDrag = null;
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       document.removeEventListener("touchmove", onMove);
       document.removeEventListener("touchend", onUp);
       document.removeEventListener("touchcancel", onCancel);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onCancel);
       cancelOpen();
       if (!dragging) {
         if (!cancelled) onDrop(null, { view, viewId }, 'click'); // 直接点击 → 当前视图顶部
@@ -1230,10 +1928,12 @@
       fab.style.left = `${home.left}px`;
       fab.style.top = `${home.top}px`;
       fab.style.transform = "scale(1)";
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        if (fabReboundTimers.get(fab) === timer) fabReboundTimers.delete(fab);
         fab.style.cssText = ""; // 清空内联样式，交还 CSS（absolute 右下角）
         fab.classList.remove("is-dragging");
       }, 420);
+      fabReboundTimers.set(fab, timer);
 
       if (!cancelled && nav) {
         // 在侧边栏视图上松手 → 打开该视图并在顶部弹出
@@ -1250,6 +1950,15 @@
 
     const onUp = () => finish(false);
     const onCancel = () => finish(true);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(true);
+      }
+    };
+    cancelActiveFabDrag = onCancel;
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onCancel);
 
     if (touchInteraction) {
       document.addEventListener("touchmove", onMove, { passive: false });
@@ -1292,12 +2001,42 @@
   // 视图标题（依赖 refreshKey：项目改名后标题同步刷新）
   $: viewTitle = getViewTitle(view, viewId, refreshKey);
 
-  // 项目视图：项目对象与全部任务（供 ProjectPanel 显示进度）
+  const PROJECT_RING_CIRCUMFERENCE = 2 * Math.PI * 9.2;
+
+  // 项目视图：项目对象、活跃任务与头部进度摘要
   $: projectObj = readProject(view, viewId, refreshKey, store);
   $: projectTasks = readProjectTasks(view, viewId, refreshKey, store);
-  // 区域视图：区域对象与作为整页筛选条件的区域内项目
+  $: projectStats = computeProjectStats(projectObj, projectTasks);
+  $: showInlineProjectMeta =
+    view === "project" && !!projectObj && !mobile && aiMode !== "header" && aiMode !== "compact" && listWidth >= 560;
+
+  function computeProjectStats(project: Project | undefined, list: Task[]) {
+    const active = list.filter((t) => !t.parentId && t.status !== "canceled");
+    const total = active.length;
+    const done = active.filter((t) => t.status === "done").length;
+    const percent = total === 0 ? 0 : Math.round((done / total) * 100);
+    const isComplete = total > 0 && done === total;
+    const dashOffset = PROJECT_RING_CIRCUMFERENCE * (1 - percent / 100);
+    const deadlineOverdue = project?.deadline ? isOverdue(project.deadline) && project.status === "active" : false;
+    const statusMap: Partial<Record<ProjectStatus, { label: string; klass: string }>> = {
+      onhold: { label: "已暂停", klass: "is-onhold" },
+      completed: { label: "已完成", klass: "is-completed" },
+      canceled: { label: "已作废", klass: "is-canceled" },
+    };
+    return {
+      total,
+      done,
+      percent,
+      isComplete,
+      dashOffset,
+      deadlineOverdue,
+      statusMeta: project ? statusMap[project.status] ?? null : null,
+    };
+  }
+  // 区域/标签视图：响应式读取，颜色或名称修改后头部立即刷新
   $: areaObj = readArea(view, viewId, refreshKey, store);
   $: areaProjects = readAreaProjects(view, viewId, refreshKey, store);
+  $: tagObj = readTag(view, viewId, refreshKey, store);
   $: if (selectedAreaProjectId && !areaProjects.some((project) => project.id === selectedAreaProjectId)) {
     selectedAreaProjectId = undefined;
   }
@@ -1316,6 +2055,10 @@
 
   function readAreaProjects(v: ViewType, id: string | undefined, _key: number, s: typeof store) {
     return v === "area" && id ? s.projects.getAreaProjects(id).sort((a, b) => a.order - b.order) : [];
+  }
+
+  function readTag(v: ViewType, id: string | undefined, _key: number, s: typeof store) {
+    return v === "tag" && id ? s.tags.get(id) : undefined;
   }
 
   function getViewTitle(view: ViewType, viewId?: string, _key?: number): string {
@@ -1381,12 +2124,61 @@
   }
 </script>
 
-<div class="task-list" class:is-compact={aiMode === 'compact'} class:is-mobile={mobile} class:is-tag-view={view === 'tag'}>
+<div class="task-list" use:observeListWidth class:is-compact={aiMode === 'compact'} class:is-mobile={mobile} class:is-tag-view={view === 'tag'}>
   <!-- 大标题 -->
-  <div class="task-list__header">
-    <div class="task-list__header-top has-border" class:has-project-menu={view === "project" && !!projectObj}>
-      {#if view === "tag" && viewId}
-        {@const tagObj = store.tags.get(viewId)}
+  <div class="task-list__header" class:is-scrolled={isListScrolled}>
+    <div
+      class="task-list__header-top has-border"
+      class:has-project-menu={view === "project" && !!projectObj}
+      class:is-project-header={view === "project" && !!projectObj}
+    >
+      {#if view === "project" && projectObj}
+        <span
+          class="task-list__project-ring"
+          class:is-complete={projectStats.isComplete}
+          role="progressbar"
+          aria-label={`项目完成进度 ${projectStats.percent}%`}
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow={projectStats.percent}
+          title={`已完成 ${projectStats.done} / 共 ${projectStats.total} 项任务（${projectStats.percent}%）`}
+        >
+          <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+            <circle
+              class="task-list__project-ring-track"
+              cx="12"
+              cy="12"
+              r="9.2"
+              fill="none"
+              stroke-width="2.4"
+            />
+            {#if projectStats.percent > 0}
+              <circle
+                class="task-list__project-ring-arc"
+                cx="12"
+                cy="12"
+                r="9.2"
+                fill="none"
+                stroke-width="2.4"
+                stroke-linecap="round"
+                stroke-dasharray={PROJECT_RING_CIRCUMFERENCE}
+                stroke-dashoffset={projectStats.dashOffset}
+                transform="rotate(-90 12 12)"
+              />
+            {/if}
+            {#if projectStats.isComplete}
+              <path
+                class="task-list__project-ring-check"
+                d="M8.4 12.2l2.3 2.3 4.9-4.9"
+                fill="none"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            {/if}
+          </svg>
+        </span>
+      {:else if view === "tag" && viewId}
         {#if tagObj?.color}
           <span class="task-list__tag-dot" style="background: {tagObj.color}"></span>
         {:else}
@@ -1396,6 +2188,27 @@
         <Icon name={viewIcon} size={22} color="var(--b3-theme-on-background)" />
       {/if}
       <h1 class="task-list__title">{viewTitle}</h1>
+      {#if showInlineProjectMeta && projectObj}
+        <div class="task-list__project-meta">
+          <span
+            class="task-list__project-pill"
+            class:is-complete={projectStats.isComplete}
+            title={`已完成 ${projectStats.done} / 共 ${projectStats.total} 项任务`}
+          >
+            <span>{projectStats.done}/{projectStats.total}</span>
+            <b>{projectStats.percent}%</b>
+          </span>
+          {#if projectObj.deadline}
+            <span class="task-list__project-deadline" class:is-overdue={projectStats.deadlineOverdue}>
+              <Icon name="iconThingsFlag" size={12} />
+              {formatDateFull(projectObj.deadline)}
+            </span>
+          {/if}
+          {#if projectStats.statusMeta}
+            <span class="task-list__project-badge {projectStats.statusMeta.klass}">{projectStats.statusMeta.label}</span>
+          {/if}
+        </div>
+      {/if}
 
       <!-- Header 操作区（AI_HEADER / COMPACT 状态：AI Button 移到 Header） -->
       {#if !mobile && aiEnabled && aiMode === 'header'}
@@ -1419,31 +2232,124 @@
         <ProjectMenu store={store} project={projectObj} {mobile} on:addheading={startAddHeading} />
       {/if}
     </div>
+    {#if getViewDescription(view)}
+      <p class="task-list__description">{getViewDescription(view)}</p>
+    {/if}
     {#if view === "area" && areaObj}
-      <div class="task-list__area-tabs" role="tablist" aria-label="项目筛选">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={!selectedAreaProjectId}
-          class="task-list__area-tab"
-          class:is-active={!selectedAreaProjectId}
-          on:click={() => (selectedAreaProjectId = undefined)}
-        >全部</button>
-        {#each areaProjects as project (project.id)}
+      <div class="task-list__filter-shell">
+        <div
+          class="task-list__area-tabs"
+          style={!mobile && filterTwoRowMaxHeight ? `max-height: ${filterBarExpanded ? (filterFullHeight || 600) : filterTwoRowMaxHeight}px;` : undefined}
+          use:observeFilterBar={filterMeasureKey}
+          role="tablist"
+          aria-label="项目筛选"
+        >
           <button
             type="button"
             role="tab"
-            aria-selected={selectedAreaProjectId === project.id}
+            data-filter-pill
+            aria-selected={!selectedAreaProjectId}
             class="task-list__area-tab"
-            class:is-active={selectedAreaProjectId === project.id}
-            title={project.name}
-            on:click={() => (selectedAreaProjectId = project.id)}
-          >{project.name}</button>
-        {/each}
+            class:is-active={!selectedAreaProjectId}
+            on:click={() => applyFilterChange(() => (selectedAreaProjectId = undefined))}
+          >全部</button>
+          {#each areaProjects as project (project.id)}
+            <button
+              type="button"
+              role="tab"
+              data-filter-pill
+              aria-selected={selectedAreaProjectId === project.id}
+              class="task-list__area-tab"
+              class:is-active={selectedAreaProjectId === project.id}
+              title={project.name}
+              on:click={() => applyFilterChange(() => (selectedAreaProjectId = project.id))}
+            ><span class="task-list__filter-label">{project.name}</span></button>
+          {/each}
+        </div>
+        {#if !mobile && filterHiddenCount > 0}
+          <button
+            type="button"
+            class="task-list__filter-more"
+            aria-expanded={filterBarExpanded}
+            on:click={() => (filterBarExpanded = !filterBarExpanded)}
+          >
+            <span>{filterBarExpanded ? "收起多余项" : `+${filterHiddenCount} 展开更多`}</span>
+            <svg class="task-list__filter-more-chevron" class:is-expanded={filterBarExpanded} width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+          </button>
+        {/if}
       </div>
-    {/if}
-    {#if getViewDescription(view)}
-      <p class="task-list__description">{getViewDescription(view)}</p>
+    {:else if isTagFilterableView(view) && viewFilterOptions.length > 0}
+      <div class="task-list__filter-shell">
+        <div
+          class="task-list__area-tabs task-list__category-tabs"
+          style={!mobile && filterTwoRowMaxHeight ? `max-height: ${filterBarExpanded ? (filterFullHeight || 600) : filterTwoRowMaxHeight}px;` : undefined}
+          use:observeFilterBar={filterMeasureKey}
+          role="tablist"
+          aria-label="分类筛选"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-filter-pill
+            aria-selected={!effectiveViewFilterKey}
+            class="task-list__area-tab"
+            class:is-active={!effectiveViewFilterKey}
+            on:click={() => applyFilterChange(() => (selectedViewFilterKey = undefined))}
+          >全部</button>
+          {#each viewScopeOptions as option (option.key)}
+            <button
+              type="button"
+              role="tab"
+              data-filter-pill
+              aria-selected={effectiveViewFilterKey === option.key}
+              class="task-list__area-tab"
+              class:is-active={effectiveViewFilterKey === option.key}
+              title={`${option.kind === "project" ? "项目" : "区域"}：${option.name}`}
+              on:click={() => applyFilterChange(() => (selectedViewFilterKey = toggleViewFilterSelection(selectedViewFilterKey, option.key)))}
+            >
+              <Icon
+                name={option.kind === "project" ? "iconThingsFolder" : "iconThingsLayers"}
+                size={12}
+                klass="task-list__filter-icon"
+              />
+              <span class="task-list__filter-label">{option.name}</span>
+            </button>
+          {/each}
+          {#if viewScopeOptions.length > 0 && viewTagOptions.length > 0}
+            <span class="task-list__filter-sep" aria-hidden="true"></span>
+          {/if}
+          {#each viewTagOptions as option (option.key)}
+            <button
+              type="button"
+              role="tab"
+              data-filter-pill
+              aria-selected={effectiveViewFilterKey === option.key}
+              class="task-list__area-tab"
+              class:is-active={effectiveViewFilterKey === option.key}
+              title={`标签：${option.name}`}
+              on:click={() => applyFilterChange(() => (selectedViewFilterKey = toggleViewFilterSelection(selectedViewFilterKey, option.key)))}
+            >
+              {#if option.color}
+                <span class="task-list__filter-dot" style="background: {option.color}"></span>
+              {:else}
+                <Icon name="iconThingsTag" size={12} klass="task-list__filter-icon" />
+              {/if}
+              <span class="task-list__filter-label">{option.name}</span>
+            </button>
+          {/each}
+        </div>
+        {#if !mobile && filterHiddenCount > 0}
+          <button
+            type="button"
+            class="task-list__filter-more"
+            aria-expanded={filterBarExpanded}
+            on:click={() => (filterBarExpanded = !filterBarExpanded)}
+          >
+            <span>{filterBarExpanded ? "收起多余分类" : `+${filterHiddenCount} 展开更多`}</span>
+            <svg class="task-list__filter-more-chevron" class:is-expanded={filterBarExpanded} width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+          </button>
+        {/if}
+      </div>
     {/if}
     {#if view === "search"}
       <div class="task-list__search-box">
@@ -1456,8 +2362,9 @@
           placeholder={mobile ? '搜索任务、备注、项目…' : '搜索标题、备注、检查项、项目、区域或标签'}
           aria-label="搜索任务"
           on:keydown={(event) => {
+            if (event.isComposing || event.keyCode === 229) return;
             if (event.key === "Escape") searchQuery = "";
-            if (mobile && event.key === 'Enter' && !event.isComposing) searchInput.blur();
+            if (mobile && event.key === 'Enter') searchInput.blur();
           }}
         />
         {#if searchQuery}
@@ -1476,7 +2383,7 @@
 
   <!-- 创建项目/区域表单 -->
   {#if showEntityForm}
-    <div use:entityPosition>
+    <div use:entityPosition transition:cardCollapse|local={{ duration: 180, slideY: -6, disabled: mobile }}>
     <EntityForm
       store={store}
       kind={showEntityForm}
@@ -1488,21 +2395,38 @@
 
   <!-- 创建任务表单（顶部）：点击新建、拖到侧边栏切视图后新建等场景；拖到列表的插入式新建在下方对应分组内渲染 -->
   {#if showCreateForm && !activeCreateSlot && !mobile}
-    <TaskCard
-      mode="create"
-      {mobile}
-      {store}
-      currentView={view}
-      currentViewId={viewId}
-      presetView={createDestView}
-      presetViewId={createDestViewId}
-      {submitCreateGroup}
-      on:cancel={handleCancelCreate}
-    />
+    <div
+      class="task-list__create-top"
+      in:cardCollapse|local={{ duration: 190, slideY: -6, disabled: mobile }}
+      out:cardCollapse|local={{ duration: 140, slideY: -4, disabled: mobile || suppressOutro || closingCreateForSubmit }}
+    >
+      <TaskCard
+        mode="create"
+        {mobile}
+        {store}
+        currentView={view}
+        currentViewId={viewId}
+        presetView={createDestView}
+        presetViewId={createDestViewId}
+        presetTags={createFilterPreset.tags}
+        presetProjectId={createFilterPreset.projectId}
+        presetAreaId={createFilterPreset.areaId}
+        {submitCreateGroup}
+        on:cancel={handleCancelCreate}
+      />
+    </div>
   {/if}
 
   <!-- 任务列表 -->
-  <div class="task-list__items" class:is-create-closing={suppressTaskLayoutMotion} bind:this={itemsEl}
+  <div
+    class="task-list__items"
+    class:is-group-moving={!!groupMotion}
+    class:is-create-closing={suppressTaskLayoutMotion}
+    class:is-project-view={view === "project" && !!projectObj}
+    bind:this={itemsEl}
+    on:scroll={(event) => {
+      isListScrolled = event.currentTarget.scrollTop > 6;
+    }}
     use:mobileSort={{ enabled: mobile && view === 'project', draggable: '.task-list__group-block[data-sort-id]', handle: '.task-list__heading-toggle', onDrop: reorderMobileHeading }}>
     {#each $failedCreations as failure (failure.submission.group[0].id)}
       <div class="task-list__create-failed">
@@ -1523,6 +2447,9 @@
         currentViewId={viewId}
         presetView={createDestView}
         presetViewId={createDestViewId}
+        presetTags={createFilterPreset.tags}
+        presetProjectId={createFilterPreset.projectId}
+        presetAreaId={createFilterPreset.areaId}
         {submitCreateGroup}
         on:cancel={handleCancelCreate}
       />
@@ -1535,7 +2462,24 @@
       </div>
     {:else}
     {#if view === "project" && projectObj}
-      <ProjectPanel store={store} project={projectObj} tasks={projectTasks} />
+      <ProjectPanel
+        store={store}
+        project={projectObj}
+        tasks={projectTasks}
+        showMeta={!showInlineProjectMeta}
+        {mobile}
+      />
+    {/if}
+    {#if view === "area" && areaObj && !selectedAreaProjectId}
+      <div class="task-list__area-notes">
+        <EntityNotes
+          entityId={areaObj.id}
+          notes={areaObj.notes || ""}
+          placeholder="添加区域备注…"
+          editPlaceholder="写点区域说明或长期参考…（支持 Markdown，可粘贴或拖入图片）"
+          onSave={async (nextNotes) => { if (areaObj) await store.areas.updateArea(areaObj.id, { notes: nextNotes }); }}
+        />
+      </div>
     {/if}
     {#if view === "projects"}
       <ProjectOverview store={store} version={refreshKey} {mobile} />
@@ -1553,7 +2497,10 @@
       </div>
     {:else}
       {#if view === "project" && projectObj && addingHeading}
-        <div class="task-list__heading-add task-list__heading-add--top">
+        <div
+          class="task-list__heading-add task-list__heading-add--top"
+          transition:cardCollapse|local={{ duration: 160, slideY: -4, disabled: mobile || suppressOutro }}
+        >
           <input
             class="task-list__heading-input"
             type="text"
@@ -1565,7 +2512,7 @@
               // 中文输入法组词中的回车是确认候选词，不提交
               if (e.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") commitAddHeading();
-              if (e.key === "Escape") { addingHeading = false; headingDraft = ""; }
+              if (e.key === "Escape") { clearHeadingOutsideListener(); addingHeading = false; headingDraft = ""; }
             }}
           />
         </div>
@@ -1573,18 +2520,20 @@
       {#each [...groupedTasks.entries()] as [group, groupItems], gi (group)}
         {@const hd = view === "upcoming" || view === "log" ? groupHeader(group) : null}
         {@const orderedItems = displayOrder(groupItems, view)}
+        {@const groupCollapsed = isGroupCollapsed(group, localCollapsedOverrides, projectObj, areaObj, tagObj)}
         <div
           class="task-list__group-block"
           data-sort-id={view === 'project' && group !== COMPLETED_GROUP ? group : undefined}
+          class:is-first-group={gi === 0}
           class:task-list__group-block--sectioned={view === "project" || view === "area" || view === "tag"}
           class:is-drop-target={dragOverGroup === group && dragOverGroup !== dragFromGroup}
+          in:cardCollapse|local={{ duration: 190, slideY: -4, disabled: mobile || suppressOutro || !allowGroupBlockMotion || view !== "project" }}
+          out:cardCollapse|local={{ duration: 150, disabled: mobile || suppressOutro || !allowGroupBlockMotion || view !== "project" }}
           bind:this={groupBlockRefs[group]}
-          on:dragover|capture={(event) => view === "project" && handleHeadingDragOver(event, group)}
-          on:drop|capture={(event) => view === "project" && handleHeadingDrop(event, group)}
         >
           {#if (view === "upcoming" || view === "log") && hd}
             {#if group.startsWith("m-") || view === "log"}
-              <!-- 月度组头（计划）/ 日志分组头：不显示大数字，“M月”/“今天” + 细线整体左对齐 -->
+              <!-- 月度组头（计划）/ 日志分组头：时间轴极淡细线分段 -->
               <div class="task-list__month" class:is-first={gi === 0}>
                 <span class="task-list__month-label">{hd.label}</span>
                 <div class="task-list__day-line"></div>
@@ -1602,7 +2551,7 @@
             <div class="task-list__group task-list__group--fixed" class:is-tonight={group === "今晚"}>
               <Icon
                 name={group === "今晚" ? "iconThingsMoonFilled" : "iconThingsToday"}
-                size={18}
+                size={17}
                 color={group === "今晚" ? ICON_COLORS.tonight : ICON_COLORS.today}
                 klass="task-list__group-icon"
               />
@@ -1615,10 +2564,9 @@
               title="点击折叠/展开"
               on:click={() => toggleGroupCollapse(group)}
             >
-              <svg class="task-list__heading-chevron" class:is-collapsed={isGroupCollapsed(group)} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
               <span class="task-list__heading-static">进行中</span>
-              {#if view === "area" || isGroupCollapsed(group)}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
-              <div class="task-list__day-line"></div>
+              {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
             </div>
           {:else if group === COMPLETED_GROUP && (view === "project" || view === "area" || view === "tag")}
             <div
@@ -1626,96 +2574,97 @@
               title="点击折叠/展开"
               on:click={() => toggleGroupCollapse(group)}
             >
-              <svg class="task-list__heading-chevron" class:is-collapsed={isGroupCollapsed(group)} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
               <span class="task-list__heading-static">已完成</span>
-              {#if view === "area" || isGroupCollapsed(group)}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
-              <div class="task-list__day-line"></div>
+              {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
             </div>
           {:else if view === "project" && projectObj && group !== "all"}
             {#if group === "none"}
               <div
                 class="task-list__heading"
+                class:is-sortable={!mobile}
                 class:is-heading-dragging={headingDragId === group}
-                class:is-drop-before={headingDropTarget?.id === group && headingDropTarget?.pos === "before"}
-                class:is-drop-after={headingDropTarget?.id === group && headingDropTarget?.pos === "after"}
-                draggable={!mobile}
-                on:dragstart={(event) => handleHeadingDragStart(event, group)}
-                on:dragend={handleHeadingDragEnd}
+                on:mousedown={(event) => handleHeadingMouseDown(event, group)}
               >
                 <button
+                  type="button"
                   class="task-list__heading-toggle"
-                  title="点击折叠/展开，拖动标题行调整分组顺序"
-                  draggable={!mobile}
-                  on:dragstart|stopPropagation={(event) => handleHeadingDragStart(event, group)}
-                  on:dragend|stopPropagation={handleHeadingDragEnd}
-                  on:click={() => toggleGroupCollapse(group)}
+                  title="点击折叠/展开，按住拖动调整分组顺序"
+                  on:click={() => { if (!headingJustDragged) toggleGroupCollapse(group); }}
                 >
-                  <svg class="task-list__heading-chevron" class:is-collapsed={isGroupCollapsed(group)} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+                  <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
                   <span class="task-list__heading-static">进行中</span>
-                  {#if isGroupCollapsed(group)}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
+                  {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
                 </button>
-                <div class="task-list__day-line"></div>
                 {#if mobile}
                   <div class="task-list__heading-actions task-list__heading-actions--mobile">
-                    <button class="task-list__heading-move" aria-label="上移分组" on:click={(event) => moveHeadingOnMobile(group, -1, event)}>↑</button>
-                    <button class="task-list__heading-move" aria-label="下移分组" on:click={(event) => moveHeadingOnMobile(group, 1, event)}>↓</button>
+                    <button type="button" class="task-list__heading-move" aria-label="上移分组" on:click={(event) => moveHeadingOnMobile(group, -1, event)}>↑</button>
+                    <button type="button" class="task-list__heading-move" aria-label="下移分组" on:click={(event) => moveHeadingOnMobile(group, 1, event)}>↓</button>
                   </div>
                 {/if}
               </div>
             {:else if projectObj.headings.find((h) => h.id === group)}
+              {@const currentHeading = projectObj.headings.find((h) => h.id === group)}
               <div
                 class="task-list__heading"
+                class:is-sortable={!mobile && editingHeadingId !== group}
                 class:is-heading-dragging={headingDragId === group}
-                class:is-drop-before={headingDropTarget?.id === group && headingDropTarget?.pos === "before"}
-                class:is-drop-after={headingDropTarget?.id === group && headingDropTarget?.pos === "after"}
-                draggable={!mobile && editingHeadingId !== group}
-                on:dragstart={(e) => handleHeadingDragStart(e, group)}
-                on:dragend={handleHeadingDragEnd}
+                on:mousedown={(event) => handleHeadingMouseDown(event, group)}
               >
                 {#if editingHeadingId === group}
                   <input
                     class="task-list__heading-input"
                     type="text"
+                    bind:this={headingEditInputEl}
                     bind:value={headingDraft}
                     on:blur={() => commitHeadingRename(projectObj.id, group)}
                     on:keydown={(e) => {
                       // 中文输入法组词中的回车是确认候选词，不提交
                       if (e.isComposing || e.keyCode === 229) return;
                       if (e.key === "Enter") commitHeadingRename(projectObj.id, group);
-                      if (e.key === "Escape") editingHeadingId = null;
+                      if (e.key === "Escape") { clearHeadingOutsideListener(); headingDraft = ""; editingHeadingId = null; }
                     }}
                   />
                 {:else}
                   <button
+                    type="button"
                     class="task-list__heading-toggle"
-                    title="点击折叠/展开，拖动标题行调整分组顺序"
-                    draggable={!mobile}
-                    on:dragstart|stopPropagation={(event) => handleHeadingDragStart(event, group)}
-                    on:dragend|stopPropagation={handleHeadingDragEnd}
-                    on:click={() => toggleGroupCollapse(group)}
+                    title="点击折叠/展开，按住拖动调整分组顺序"
+                    on:click={() => { if (!headingJustDragged) toggleGroupCollapse(group); }}
                   >
-                    <svg class="task-list__heading-chevron" class:is-collapsed={isGroupCollapsed(group)} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-                    <span class="task-list__heading-title">{projectObj.headings.find((h) => h.id === group)?.title}</span>
-                    {#if isGroupCollapsed(group)}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
+                    <svg class="task-list__heading-chevron" class:is-collapsed={groupCollapsed} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+                    <span class="task-list__heading-title">{currentHeading?.title}</span>
+                    {#if groupItems.length > 0}<span class="task-list__heading-count">{groupItems.length}</span>{/if}
                   </button>
                 {/if}
-                <div class="task-list__day-line"></div>
                 <div class="task-list__heading-actions" class:task-list__heading-actions--mobile={mobile}>
                   <button
+                    type="button"
                     class="task-list__heading-edit"
                     title="重命名分组"
-                    on:click={() => startHeadingRename(projectObj.headings.find((h) => h.id === group))}
+                    on:mousedown|stopPropagation
+                    on:click|stopPropagation={() => startHeadingRename(currentHeading)}
                   ><Icon name="iconThingsPencil" size={11} /></button>
                   <button
+                    type="button"
                     class="task-list__heading-del"
                     title="删除标题分组（任务移入进行中）"
-                    on:click={() => removeHeading(projectObj.id, group)}
+                    on:mousedown|stopPropagation
+                    on:click|stopPropagation={() => confirmRemoveHeading(projectObj.id, group, currentHeading?.title || "")}
                   >×</button>
                 </div>
               </div>
             {/if}
           {/if}
-          {#if !isGroupCollapsed(group)}
+          <div class="task-list__group-body-host">
+          {#if !groupCollapsed || groupMotion?.group === group || retainedGroups.has(group)}
+          <div
+            class="task-list__group-body"
+            class:is-collapsing={groupMotion?.group === group && groupMotion.collapsing}
+            class:is-folded={groupCollapsed && groupMotion?.group !== group}
+            inert={groupCollapsed}
+            bind:this={groupBodyRefs[group]}
+          >
           <DragSort
             {mobile}
             sortable={view !== 'search' && group !== COMPLETED_GROUP}
@@ -1728,6 +2677,7 @@
             itemKey="id"
             on:reorder={(e) => handleReorder(e, orderedItems)}
             on:drop={handleDrop}
+            on:dragmove={(e) => trackDragOver(e.detail)}
             on:dragstart={() => handleGroupDragStart(group)}
             on:dragend={handleGroupDragEnd}
             let:items={displayItems}
@@ -1740,7 +2690,12 @@
             {#each displayItems as task, ti (task.id)}
               <div class="task-list__animated-slot" data-sort-id={task.id} animate:animateTaskSlot={suppressTaskLayoutMotion || suppressDragLayoutMotion}>
                 {#if activeCreateSlot && activeCreateSlot.group === group && activeCreateSlot.index === ti}
-                  <div class="task-list__create-slot" bind:this={createCardHostEl}>
+                  <div
+                    class="task-list__create-slot"
+                    in:cardCollapse|local={{ duration: 190, slideY: -6, disabled: mobile }}
+                    out:cardCollapse|local={{ duration: 140, slideY: -4, disabled: mobile || suppressOutro || closingCreateForSubmit }}
+                    bind:this={createCardHostEl}
+                  >
                     <TaskCard
                       mode="create"
                       {mobile}
@@ -1751,6 +2706,9 @@
                       presetHeadingId={view === "project" && group !== "none" && group !== "all" && group !== COMPLETED_GROUP ? group : undefined}
                       presetView={createDestView}
                       presetViewId={createDestViewId}
+                      presetTags={createFilterPreset.tags}
+                      presetProjectId={createFilterPreset.projectId}
+                      presetAreaId={createFilterPreset.areaId}
                       {submitCreateGroup}
                       on:cancel={handleCancelCreate}
                     />
@@ -1759,7 +2717,8 @@
                 <div
                   class="task-list__item-wrapper"
                   class:is-dragging={draggedId === task.id}
-                  out:taskRowExit={task.id}
+                  class:is-just-created={justCreatedTaskIds.has(task.id)}
+                  out:taskRowExit|local={task.id}
                 >
                   {#if view === "search" && getSearchMatchLabels(task).length}
                     <div class="task-list__search-matches">
@@ -1768,25 +2727,36 @@
                       {/each}
                     </div>
                   {/if}
-                  <TaskCard
-                    mode="edit"
-                    {mobile}
-                    {task}
-                    {store}
-                    inlineDate={view === "upcoming" && group.startsWith("m-")}
-                    isDragging={draggedId === task.id}
-                    currentView={view}
-                    {registerItem}
-                    {unregisterItem}
-                    on:dragstart={(e) => {
-                      if (view !== "search" && group !== COMPLETED_GROUP) handleDragStart(e.detail.event, task.id, e.detail.currentEvent);
-                    }}
-                  />
+                  <TaskMount
+                    defer={!mobile && ti >= 24 && (view === "project" || view === "area" || view === "tag")}
+                    id={task.id} title={task.title}
+                    {registerItem} {unregisterItem} observe={observeRow}
+                  >
+                    <TaskCard
+                      mode="edit"
+                      {mobile}
+                      {task}
+                      {store}
+                      inlineDate={view === "upcoming" && group.startsWith("m-")}
+                      isDragging={draggedId === task.id}
+                      currentView={view}
+                      {registerItem}
+                      {unregisterItem}
+                      on:dragstart={(e) => {
+                        if (view !== "search" && group !== COMPLETED_GROUP) handleDragStart(e.detail.event, task.id, e.detail.currentEvent);
+                      }}
+                    />
+                  </TaskMount>
                 </div>
               </div>
             {/each}
             {#if activeCreateSlot && activeCreateSlot.group === group && activeCreateSlot.index >= displayItems.length}
-              <div class="task-list__create-slot" bind:this={createCardHostEl}>
+              <div
+                class="task-list__create-slot"
+                in:cardCollapse|local={{ duration: 190, slideY: -6, disabled: mobile }}
+                out:cardCollapse|local={{ duration: 140, slideY: -4, disabled: mobile || suppressOutro || closingCreateForSubmit }}
+                bind:this={createCardHostEl}
+              >
                 <TaskCard
                   mode="create"
                   {mobile}
@@ -1797,13 +2767,18 @@
                   presetHeadingId={view === "project" && group !== "none" && group !== "all" && group !== COMPLETED_GROUP ? group : undefined}
                   presetView={createDestView}
                   presetViewId={createDestViewId}
+                  presetTags={createFilterPreset.tags}
+                  presetProjectId={createFilterPreset.projectId}
+                  presetAreaId={createFilterPreset.areaId}
                   {submitCreateGroup}
                   on:cancel={handleCancelCreate}
                 />
               </div>
             {/if}
           </DragSort>
+          </div>
           {/if}
+          </div>
         </div>
       {/each}
 
@@ -1845,19 +2820,25 @@
     flex-wrap: wrap;
     gap: 8px;
     margin: 8px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--things-danger-border);
+    border-radius: var(--things-radius-md);
+    background: var(--things-danger-soft);
     > div { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
     strong, small { display: block; }
-    small { color: var(--b3-theme-on-surface); }
+    strong { font-size: 13px; color: var(--b3-theme-on-background); }
+    small { font-size: 12px; color: var(--b3-theme-on-surface-light); margin-top: 2px; }
   }
 
   .task-list {
+    --things-list-gutter: clamp(24px, 4.5vw, 60px);
     flex: 1;
     display: flex;
     flex-direction: column;
     height: 100%;
     overflow: hidden;
     position: relative;
-    padding: 0 72px;
+    padding: 0 var(--things-list-gutter);
 
     // COMPACT 状态：间距/文字压缩、次要信息隐藏（设计文档 §十）
     &.is-compact {
@@ -1913,6 +2894,10 @@
       .task-list__header-top.has-border {
         padding-bottom: 18px;
         border-bottom: 0;
+
+        &.is-project-header {
+          padding-bottom: 6px;
+        }
       }
 
       .task-list__title {
@@ -1927,6 +2912,15 @@
       }
 
       .task-list__header-btn { min-width: 44px; min-height: 44px; padding: 8px; }
+      .task-list__filter-shell { width: 100%; margin-top: 4px; }
+      .task-list__area-tabs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overflow-y: hidden;
+        white-space: nowrap;
+        scrollbar-width: none;
+        &::-webkit-scrollbar { display: none; }
+      }
       .task-list__area-tab { min-height: 40px; }
       .task-list__search-box { margin-top: 10px; padding: 4px 10px; }
       .task-list__search-box input { min-height: 44px; font-size: 16px; }
@@ -1986,8 +2980,16 @@
         margin-top: 20px;
       }
 
-      :global(.project-panel__notes-edit), :global(.project-panel__notes-expand) { opacity: 1; min-height: 36px; }
-      :global(.project-panel__notes-edit), :global(.project-panel__notes-done) { width: 36px; height: 36px; }
+      :global(.entity-notes__read),
+      :global(.entity-notes__editor) { margin: 0 -6px; padding-left: 8px; padding-right: 8px; }
+      :global(.entity-notes__md) { padding-right: 40px; font-size: 15px; line-height: 1.6; }
+      :global(.entity-notes__textarea) { font-size: 16px; }
+      :global(.entity-notes__edit) { opacity: 1; width: 34px; height: 34px; }
+      :global(.entity-notes__toggle) { min-height: 36px; font-size: 13px; }
+      :global(.entity-notes__cancel),
+      :global(.entity-notes__done) { min-height: 36px; padding: 6px 14px; font-size: 13px; }
+      :global(.entity-notes__hint) { display: none; }
+      :global(.entity-notes__footer) { justify-content: flex-end; }
 
       .things-fab-group {
         right: calc(16px + env(safe-area-inset-right));
@@ -2006,86 +3008,337 @@
     &__header {
       display: flex;
       flex-direction: column;
-      padding: 80px 0 0;
+      padding: var(--things-panel-header-top) 0 8px;
+      border-bottom: 1px solid transparent;
+      transition: border-color var(--things-transition-fast);
       flex-shrink: 0;
+
+      // 仅当任务列表向下滚动时柔和浮现 1px 滚动边界线，常态保持 Things 3 零多余横线
+      &.is-scrolled {
+        border-bottom-color: var(--things-border-subtle);
+      }
 
       &-top {
         display: flex;
         align-items: center;
         gap: 10px;
-        padding-bottom: 14px;
+        min-height: var(--things-panel-header-row);
+        box-sizing: content-box;
+        padding-bottom: 4px;
 
-        // 标题下方分隔线
         &.has-border {
-          border-bottom: 1px solid var(--b3-border-color);
-          padding-bottom: 14px;
+          border-bottom: 0;
+          padding-bottom: 4px;
+        }
+
+        &.is-project-header {
+          padding-bottom: 2px;
         }
 
         &.has-project-menu .task-list__title {
           flex: 1;
           min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
       }
     }
 
-    // 区域页面的项目筛选：保持单行，项目较多时横向滚动。
-    &__area-tabs {
-      display: flex;
+    &__project-ring {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
-      min-width: 0;
-      padding: 10px 0 1px 5px;
-      margin-bottom: 8px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      white-space: nowrap;
-      scrollbar-width: thin;
-    }
+      justify-content: center;
 
-    &__area-tab {
-      flex: 0 0 auto;
-      max-width: 220px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      border: 1px solid color-mix(in srgb, #3b7ff0 18%, var(--b3-border-color));
-      border-radius: 999px;
-      padding: 3px 10px;
-      background: color-mix(in srgb, #3b7ff0 9%, var(--b3-theme-background));
-      color: color-mix(in srgb, #3b7ff0 72%, var(--b3-theme-on-surface));
-      font: inherit;
-      font-size: 12px;
-      line-height: 18px;
-      cursor: pointer;
-      transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-
-      &:hover {
-        color: #3b7ff0;
-        border-color: color-mix(in srgb, #3b7ff0 32%, var(--b3-border-color));
-        background: color-mix(in srgb, #3b7ff0 10%, var(--b3-theme-background));
+      svg {
+        display: block;
       }
 
-      &.is-active {
-        color: #ffffff;
-        border-color: #3b7ff0;
-        background: #3b7ff0;
+      &-track {
+        stroke: color-mix(in srgb, var(--things-accent) 24%, var(--things-border));
+      }
+
+      &-arc {
+        stroke: var(--things-accent);
+        transition: stroke-dashoffset 0.35s var(--things-ease), stroke var(--things-transition-fast);
+      }
+
+      &-check {
+        stroke: var(--things-success);
+      }
+
+      &.is-complete {
+        .task-list__project-ring-track {
+          stroke: color-mix(in srgb, var(--things-success) 24%, var(--things-border));
+        }
+
+        .task-list__project-ring-arc {
+          stroke: var(--things-success);
+        }
+      }
+    }
+
+    &__project-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    &__project-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid var(--things-border-subtle);
+      background: var(--things-surface-subtle);
+      color: var(--b3-theme-on-surface-light);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      line-height: 18px;
+      white-space: nowrap;
+
+      b {
+        color: var(--things-accent-text);
         font-weight: 600;
-        box-shadow: 0 1px 4px rgba(59, 127, 240, 0.2);
+      }
+
+      &.is-complete {
+        border-color: var(--things-success-border);
+        background: var(--things-success-soft);
+        color: var(--things-success);
+
+        b {
+          color: var(--things-success);
+        }
+      }
+    }
+
+    &__project-deadline {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--things-danger);
+      white-space: nowrap;
+
+      &.is-overdue {
+        border: 1px solid var(--things-danger-border);
+        background: var(--things-danger-soft);
+        padding: 2px 9px;
+        border-radius: var(--things-radius-pill);
+        font-weight: 600;
+      }
+    }
+
+    &__project-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: var(--things-radius-pill);
+      border: 1px solid transparent;
+      white-space: nowrap;
+
+      &.is-onhold {
+        border-color: var(--things-warning-border);
+        background: var(--things-warning-soft);
+        color: var(--things-warning);
+      }
+      &.is-completed {
+        border-color: var(--things-success-border);
+        background: var(--things-success-soft);
+        color: var(--things-success);
+      }
+      &.is-canceled {
+        border-color: var(--things-border-subtle);
+        background: var(--things-surface-hover);
+        color: var(--b3-theme-on-surface-light);
+      }
+    }
+
+    // 区域页（项目筛选）与 6 个标准视图（项目/区域/标签综合筛选）：桌面端自然折行（最多 2 行 + 展开更多），零滚动条
+    &__filter-shell {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      margin-top: 8px;
+      margin-bottom: 2px;
+      min-width: 0;
+    }
+
+    &__area-tabs {
+      position: relative;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 7px;
+      width: calc(100% + 8px);
+      min-width: 0;
+      margin: 0 -4px;
+      padding: 3px 4px 8px;
+      box-sizing: border-box;
+      overflow: hidden;
+      transition: max-height 210ms var(--things-ease);
+    }
+
+    &__filter-more {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 4px;
+      padding: 2px 8px 2px 2px;
+      border: none;
+      border-radius: var(--things-radius-xs);
+      background: transparent;
+      color: var(--b3-theme-on-surface-light);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 18px;
+      cursor: pointer;
+      transition: color var(--things-transition-fast), background-color var(--things-transition-fast);
+
+      &:hover {
+        color: var(--things-accent-text);
+        background: var(--things-accent-soft);
       }
 
       &:focus-visible {
-        outline: 2px solid color-mix(in srgb, #3b7ff0 72%, white);
-        outline-offset: 2px;
+        outline: none;
+        box-shadow: var(--things-focus-ring);
       }
+    }
+
+    &__filter-more-chevron {
+      transition: transform var(--things-transition-fast);
+
+      &.is-expanded {
+        transform: rotate(180deg);
+      }
+    }
+
+    &__area-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      flex: 0 0 auto;
+      max-width: 220px;
+      border: 1px solid var(--things-accent-border);
+      border-radius: var(--things-radius-pill);
+      padding: 4px 12px;
+      background: var(--things-accent-tint);
+      color: var(--things-accent-text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 18px;
+      cursor: pointer;
+      transition:
+        color var(--things-transition-fast),
+        background-color var(--things-transition-fast),
+        border-color var(--things-transition-fast),
+        box-shadow var(--things-transition-fast),
+        transform var(--things-transition-fast);
+
+      &:hover {
+        color: var(--things-accent);
+        border-color: var(--things-accent-border-strong);
+        background: var(--things-accent-tint-hover);
+      }
+
+      &:active {
+        transform: scale(0.97);
+      }
+
+      &.is-active {
+        color: var(--things-on-accent);
+        border-color: var(--things-accent);
+        background: var(--things-accent);
+        font-weight: 600;
+        box-shadow: 0 2px 8px color-mix(in srgb, var(--things-accent) 28%, transparent);
+
+        .task-list__filter-dot {
+          box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
+        }
+
+        :global(.task-list__filter-icon) {
+          opacity: 0.95;
+        }
+      }
+
+      &:focus-visible {
+        outline: none;
+        box-shadow: var(--things-focus-ring);
+      }
+    }
+
+    :global(.task-list__filter-icon) {
+      opacity: 0.78;
+      flex-shrink: 0;
+    }
+
+    &__filter-sep {
+      width: 1px;
+      height: 16px;
+      flex: 0 0 auto;
+      background: var(--things-border);
+      margin: 0 2px;
+    }
+
+    &__filter-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    &__filter-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     // 分组块：跨组拖拽时作为落点区域，命中高亮
     &__group-block {
-      border-radius: 12px;
-      transition: background-color 0.15s ease;
+      position: relative;
+      border-radius: var(--things-radius-md);
+      transition: background-color var(--things-transition-fast);
 
       &.is-drop-target {
-        background: var(--b3-theme-primary-light);
+        background: var(--things-accent-soft);
       }
+    }
+
+    &__group-body-host {
+      position: relative;
+    }
+
+    &__group-body { display: flow-root; }
+
+    &__items.is-group-moving { overflow-anchor: none; }
+
+    &__group-body.is-folded {
+      height: 0;
+      overflow: hidden;
+      content-visibility: hidden;
+      pointer-events: none;
+    }
+
+    &__group-body.is-collapsing {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 0;
+      will-change: transform, opacity, clip-path;
     }
 
     // 项目/区域/标签视图：分组之间的结构性留白，挂在块级元素上，
@@ -2094,106 +3347,117 @@
       margin-top: 14px;
     }
 
-    // 计划视图日期分组头：左侧大数字 + 右侧（描述 + 其下延伸细线，二者左对齐）
+    // 计划视图日期分组头：大号数字 + 日期说明与极淡时间轴细线
     &__day {
       display: flex;
       align-items: baseline;
       gap: 10px;
-      margin-top: 48px;
+      margin-top: 28px;
+      margin-bottom: 4px;
 
       &.is-first {
-        margin-top: 12px;
+        margin-top: 6px;
       }
     }
 
     &__day-num {
-      font-size: 34px;
+      font-size: 28px;
       font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
       line-height: 1;
       color: var(--b3-theme-on-background);
     }
 
-    // 描述与细线纵向排列：细线左边与描述文字左边对齐
     &__day-meta {
       flex: 1;
       min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
 
       .task-list__day-line {
         flex: none;
         align-self: stretch;
-        margin-top: 0;
       }
     }
 
     &__day-label {
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 600;
-      color: var(--b3-theme-on-surface-light); // 灰色，与分割线同属弱化层级
+      color: var(--b3-theme-on-surface-light);
     }
 
+    // 时间轴极淡细线（仅用于计划日期/月度头、日志日期头与今天视图「今晚」）
     &__day-line {
       flex: 1;
-      align-self: flex-start; // 行内用法（今天视图组头/标题分组）对齐上沿
-      margin-top: 4px;
       height: 1px;
-      background: var(--b3-border-color);
+      background: color-mix(in srgb, var(--things-border) 58%, transparent);
     }
 
-    // 月度分组头：去掉大数字，“M月” + 细线整体靠左（与日期数字列同一左边界）
+    // 月度分组头（计划）/ 日志分组头：标题 + 居中极淡细线
     &__month {
       display: flex;
       align-items: center;
       gap: 10px;
-      margin-top: 48px;
+      margin-top: 26px;
+      margin-bottom: 4px;
 
       &.is-first {
-        margin-top: 12px;
-      }
-
-      .task-list__day-line {
-        align-self: center;
-        margin-top: 0;
+        margin-top: 6px;
       }
     }
 
     &__month-label {
       flex-shrink: 0;
-      font-size: 16px;
+      font-size: 14.5px;
       font-weight: 700;
       color: var(--b3-theme-on-background);
     }
 
-    // 项目标题分组（headings）头
+    // 项目 / 区域 / 标签分组头：纯排版无横线，靠留白、字重与柔和计数建立层次
     &__heading {
-      position: relative; // × 删除按钮绝对定位浮于线尾，不占布局
+      position: relative;
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin-top: 28px;
+      gap: 6px;
+      margin-top: 24px;
+      margin-bottom: 4px;
     }
 
     &__group-block:first-child &__heading {
-      margin-top: 8px;
+      margin-top: 6px;
     }
 
-    // 标签详情没有项目/区域说明面板，首个“进行中”与大标题分割线之间需要更舒展的留白。
+    &__items.is-project-view &__group-block.is-first-group &__heading {
+      margin-top: 14px;
+    }
+
+    &__area-notes {
+      padding: 2px 0 8px;
+    }
+
+    &__area-notes + &__group-block &__heading {
+      margin-top: 14px;
+    }
+
     &.is-tag-view &__group-block:first-child &__heading {
-      margin-top: 20px;
+      margin-top: 10px;
     }
 
-    &__heading-static,
-    &__heading-title {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 0.03em;
-      color: var(--b3-theme-on-surface);
+    &__heading-static {
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--b3-theme-on-surface-light);
       white-space: nowrap;
     }
 
     &__heading-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: var(--things-accent-text);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -2218,7 +3482,7 @@
     &__heading-chevron {
       flex-shrink: 0;
       color: var(--b3-theme-on-surface-light);
-      transition: transform 0.15s ease;
+      transition: transform 235ms cubic-bezier(0.24, 0.46, 0.24, 1);
 
       &.is-collapsed {
         transform: rotate(-90deg);
@@ -2227,27 +3491,26 @@
 
     &__heading-count {
       flex-shrink: 0;
-      padding-top: 1px;
+      padding: 0 6px;
+      border-radius: var(--things-radius-pill);
+      background: var(--things-surface-subtle);
       font-size: 11px;
       font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      line-height: 17px;
       color: var(--b3-theme-on-surface-light);
     }
 
-    // 隐藏时不占布局，横线与“进行中/已完成”等长；显示时用底色遮住线，避免视觉重叠。
+    // 紧跟标题右侧悬停浮现，不再悬浮在页面最右端
     &__heading-actions {
-      position: absolute;
-      right: 0;
-      top: 50%;
-      transform: translateY(-50%);
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 4px;
-      padding-left: 8px;
-      background: var(--b3-theme-background);
+      gap: 3px;
+      margin-left: 4px;
       visibility: hidden;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 0.15s ease;
+      transition: opacity var(--things-transition-fast);
     }
 
     &__heading:hover &__heading-actions,
@@ -2259,20 +3522,21 @@
 
     // ✎ 重命名：与 × 删除同款悬浮按钮
     &__heading-edit {
-      width: 22px;
-      height: 22px;
+      width: 24px;
+      height: 24px;
       border: none;
-      border-radius: 4px;
+      border-radius: var(--things-radius-xs);
       background: var(--b3-theme-background);
       cursor: pointer;
       color: var(--b3-theme-on-surface-light);
       display: flex;
       align-items: center;
       justify-content: center;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-primary-light);
-        color: var(--b3-theme-primary);
+        background: var(--things-accent-soft);
+        color: var(--things-accent);
       }
     }
 
@@ -2280,10 +3544,10 @@
       width: 28px;
       height: 28px;
       border: none;
-      border-radius: 6px;
-      background: var(--b3-theme-surface-light);
+      border-radius: var(--things-radius-xs);
+      background: var(--things-surface-hover);
       cursor: pointer;
-      color: var(--b3-theme-primary);
+      color: var(--things-accent);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -2291,41 +3555,41 @@
       font-size: 15px;
     }
 
-    // 分组拖拽排序：被拖行半透明；落点亮主色指引线（box-shadow 不占布局）
-    &__heading[draggable="true"] {
+    // 分组拖拽排序：被拖行柔和淡出；落点用容器级指引线清晰标示分组边界
+    &__heading.is-sortable {
       cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
     }
 
     &__heading.is-heading-dragging {
-      opacity: 0.4;
+      opacity: 0.35;
     }
 
-    &__heading.is-drop-before {
-      box-shadow: 0 -2px 0 0 var(--b3-theme-primary);
-    }
-
-    &__heading.is-drop-after {
-      box-shadow: 0 2px 0 0 var(--b3-theme-primary);
+    :global(.task-list__heading-indicator) {
+      left: var(--things-list-gutter);
+      right: var(--things-list-gutter);
     }
 
     &__heading-input {
-      width: 200px;
+      width: 220px;
       font-size: 13px;
       font-weight: 600;
-      border: 1px solid var(--b3-theme-primary);
-      border-radius: 6px;
-      padding: 3px 8px;
+      border: 1px solid var(--things-accent);
+      border-radius: var(--things-radius-xs);
+      padding: 4px 9px;
       outline: none;
-      background: var(--b3-theme-surface);
-      color: var(--b3-theme-on-surface);
+      background: var(--b3-theme-background);
+      color: var(--b3-theme-on-background);
+      box-shadow: var(--things-focus-ring);
     }
 
     // × 删除
     &__heading-del {
-      width: 22px;
-      height: 22px;
+      width: 24px;
+      height: 24px;
       border: none;
-      border-radius: 4px;
+      border-radius: var(--things-radius-xs);
       background: var(--b3-theme-background);
       cursor: pointer;
       font-size: 14px;
@@ -2333,31 +3597,16 @@
       display: flex;
       align-items: center;
       justify-content: center;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-error-light);
-        color: var(--b3-theme-error);
-      }
-    }
-
-    &__heading-addbtn {
-      margin-top: 20px;
-      padding: 6px 10px;
-      border: none;
-      border-radius: 6px;
-      background: transparent;
-      cursor: pointer;
-      font-size: 13px;
-      color: var(--b3-theme-on-surface-light);
-
-      &:hover {
-        background: var(--b3-theme-surface-light);
-        color: var(--b3-theme-on-surface);
+        background: var(--things-danger-soft);
+        color: var(--things-danger);
       }
     }
 
     &__heading-add {
-      margin-top: 20px;
+      margin-top: 16px;
 
       &--top {
         margin: 8px 0 6px;
@@ -2371,24 +3620,20 @@
       flex-shrink: 0;
     }
 
-    &__empty-icon {
+    :global(.task-list__empty-icon) {
       color: var(--b3-theme-on-surface-light);
-      margin-bottom: 4px;
-    }
-
-    &__title-wrap {
-      display: flex;
-      flex-direction: column;
-      flex: 1;
+      opacity: 0.55;
+      margin-bottom: 6px;
     }
 
     &__title {
-      font-size: 24px;
+      font-size: 25px;
       font-weight: 700;
+      letter-spacing: -0.02em;
       color: var(--b3-theme-on-background);
       margin: 0;
       text-align: left;
-      line-height: 1.2;
+      line-height: 1.25;
     }
 
     // Header 操作区（AI_HEADER / COMPACT 状态）
@@ -2404,15 +3649,18 @@
       display: flex;
       align-items: center;
       gap: 5px;
-      padding: 6px 12px;
-      border: 1px solid var(--b3-theme-primary);
-      border-radius: 7px;
-      background: var(--b3-theme-surface);
-      color: var(--b3-theme-primary);
+      padding: 5px 11px;
+      border: 1px solid var(--things-accent-border-strong);
+      border-radius: var(--things-radius-sm);
+      background: var(--things-accent-tint);
+      color: var(--things-accent-text);
       font-size: 12px;
       font-weight: 500;
       cursor: pointer;
-      transition: all 0.15s;
+      transition:
+        background-color var(--things-transition-fast),
+        color var(--things-transition-fast),
+        border-color var(--things-transition-fast);
 
       svg {
         width: 14px;
@@ -2420,22 +3668,30 @@
       }
 
       &:hover {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        border-color: var(--things-accent);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
       }
 
       &--mini {
         padding: 5px;
-        border-color: var(--b3-border-color);
+        border-color: var(--things-border-subtle);
         color: var(--b3-theme-on-surface-light);
         background: transparent;
+
+        &:hover {
+          border-color: var(--things-accent-border-strong);
+          background: var(--things-accent-tint);
+          color: var(--things-accent);
+        }
       }
     }
 
     &__description {
-      font-size: 13px;
+      font-size: 12.5px;
+      line-height: 1.5;
       color: var(--b3-theme-on-surface-light);
-      margin: 10px 0 0;
+      margin: 8px 0 0;
       text-align: left;
     }
 
@@ -2443,17 +3699,21 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      margin-top: 18px;
-      padding: 11px 13px;
-      border: 1px solid var(--b3-border-color);
-      border-radius: 12px;
-      background: var(--b3-theme-background);
+      margin-top: 14px;
+      padding: 10px 13px;
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-md);
+      background: var(--things-surface-subtle);
       color: var(--b3-theme-on-surface-light);
-      box-shadow: 0 3px 12px rgba(30, 43, 62, 0.06);
+      transition:
+        border-color var(--things-transition-fast),
+        background-color var(--things-transition-fast),
+        box-shadow var(--things-transition-fast);
 
       &:focus-within {
-        border-color: var(--b3-theme-primary);
-        box-shadow: 0 0 0 3px var(--b3-theme-primary-light);
+        border-color: var(--things-accent);
+        background: var(--b3-theme-background);
+        box-shadow: var(--things-focus-ring);
       }
 
       input {
@@ -2474,36 +3734,43 @@
         height: 24px;
         padding: 0;
         border: none;
-        border-radius: 6px;
+        border-radius: var(--things-radius-xs);
         background: transparent;
         color: var(--b3-theme-on-surface-light);
         font-size: 17px;
         cursor: pointer;
+        transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
         &:hover {
-          background: var(--b3-theme-surface-light);
+          background: var(--things-surface-hover);
           color: var(--b3-theme-on-background);
         }
       }
     }
 
     &__search-summary {
-      margin-top: 9px;
-      font-size: 11px;
+      margin-top: 8px;
+      font-size: 12px;
       color: var(--b3-theme-on-surface-light);
     }
 
     &__items {
+      position: relative;
       flex: 1;
+      overflow-x: hidden;
       overflow-y: auto;
-      // 滚动容器撑满页宽（负外边距抵消外层 72px 内边距），滚动条落在页面右沿；
-      // 内容再用内边距拉回，保持原有 72px 左右留白
-      margin: 0 -72px;
-      padding: 12px 72px 32px;
+      // 滚动容器撑满页宽（负外边距抵消外层左右留白），滚动条落在页面右沿；
+      // 内容再用内边距拉回，保持左右留白一致
+      margin: 0 calc(var(--things-list-gutter) * -1);
+      padding: 14px var(--things-list-gutter) 44px;
+
+      &.is-project-view {
+        padding-top: 2px;
+      }
 
       // + 按钮拖拽落点：浅色底示意可放置区域
-      &.is-drop-hover {
-        background: var(--b3-theme-primary-light);
+      &:global(.is-drop-hover) {
+        background: var(--things-accent-soft);
       }
     }
 
@@ -2512,10 +3779,19 @@
         opacity: 0;
         pointer-events: none;
       }
+
+      &.is-just-created {
+        animation: task-land-in 220ms var(--things-ease) both;
+
+        :global(.task-card) {
+          animation: task-land-glow 720ms var(--things-ease) both;
+        }
+      }
     }
 
     &__animated-slot:global(.is-leaving) {
       pointer-events: none;
+      will-change: opacity, transform;
     }
 
     // 关闭新建卡片时禁止已有任务补位动画，避免半透明卡片上出现向上移动的任务拖影。
@@ -2528,15 +3804,17 @@
       display: flex;
       flex-wrap: wrap;
       gap: 5px;
-      padding: 5px 28px 0;
+      padding: 5px 28px 2px;
 
       span {
-        padding: 2px 7px;
-        border-radius: 999px;
-        background: var(--b3-theme-surface-light);
-        color: var(--b3-theme-on-surface-light);
-        font-size: 10px;
-        line-height: 1.4;
+        padding: 1px 8px;
+        border-radius: var(--things-radius-pill);
+        border: 1px solid var(--things-accent-border);
+        background: var(--things-accent-tint);
+        color: var(--things-accent-text);
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 17px;
       }
     }
 
@@ -2564,18 +3842,14 @@
         text-transform: none;
 
         &.is-tonight {
-          margin-top: 36px;
-        }
-
-        .task-list__day-line {
-          align-self: center;
-          margin-top: 0;
+          margin-top: 26px;
+          font-size: 16.5px;
         }
       }
     }
 
-    &__group-icon {
-      font-size: 20px;
+    :global(.task-list__group-icon) {
+      font-size: 18px;
       line-height: 1;
     }
 
@@ -2584,18 +3858,21 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 48px 16px;
+      padding: 56px 16px;
       text-align: center;
       color: var(--b3-theme-on-surface-light);
 
       p {
-        margin: 4px 0;
+        margin: 6px 0 2px;
         font-size: 14px;
+        font-weight: 500;
+        color: var(--b3-theme-on-surface);
       }
 
       span {
         margin-top: 3px;
-        font-size: 11px;
+        font-size: 12px;
+        opacity: 0.85;
       }
 
       &--search {
@@ -2636,46 +3913,60 @@
     padding: 0;
     line-height: 1;
     box-sizing: border-box;
-    width: 56px;
-    height: 56px;
+    width: 52px;
+    height: 52px;
     border-radius: 50%;
     border: none;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-    transition: transform 0.2s, box-shadow 0.2s;
+    box-shadow: var(--things-shadow-fab);
+    transition:
+      transform var(--things-transition-fast),
+      box-shadow var(--things-transition-fast),
+      background-color var(--things-transition-fast),
+      color var(--things-transition-fast);
 
     svg {
       display: block;
-      flex: 0 0 24px;
-      width: 24px;
-      height: 24px;
+      flex: 0 0 22px;
+      width: 22px;
+      height: 22px;
     }
 
     &:hover {
-      transform: scale(1.05);
-      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25);
+      transform: translateY(-1px) scale(1.04);
+      box-shadow: 0 10px 24px color-mix(in srgb, var(--things-accent) 26%, rgba(15, 23, 42, 0.22));
+    }
+
+    &:active {
+      transform: scale(0.96);
+    }
+
+    &:focus-visible {
+      outline: none;
+      box-shadow: var(--things-focus-ring), var(--things-shadow-fab);
     }
 
     // "+" 按钮：主题色
     &--add {
-      background: var(--b3-theme-primary);
-      color: var(--b3-theme-on-primary);
+      background: var(--things-accent);
+      color: var(--things-on-accent);
     }
 
     // "✨" AI 按钮：扁平化现代风格；从宽屏切换回中屏时弹出（morph 时序）
     &--ai {
-      background: var(--b3-theme-surface);
-      color: var(--b3-theme-primary);
-      border: 1.5px solid var(--b3-theme-primary);
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+      background: var(--things-surface-elevated);
+      color: var(--things-accent);
+      border: 1.5px solid var(--things-accent-border-strong);
+      box-shadow: var(--things-shadow-card);
       animation: fab-pop-in 0.3s cubic-bezier(0.2, 0.75, 0.25, 1);
 
       &:hover {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        border-color: var(--things-accent);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
       }
     }
 
@@ -2689,11 +3980,41 @@
     }
 
     // 拖拽状态：本体跟随光标，抬起放大（位置由内联样式驱动，见 handleFabDragDown）
-    &.is-dragging {
+    &:global(.is-dragging) {
       transform: scale(1.08);
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.32);
       cursor: grabbing;
     }
   }
 
+  @keyframes task-land-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -6px, 0) scale(0.99);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  @keyframes task-land-glow {
+    0%, 26% {
+      background: var(--things-accent-soft);
+    }
+    100% {
+      background: transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .task-list__item-wrapper.is-just-created,
+    .task-list__item-wrapper.is-just-created :global(.task-card) {
+      animation: none !important;
+    }
+    .task-list__heading-chevron,
+    .task-list__area-tabs {
+      transition: none !important;
+    }
+  }
 </style>

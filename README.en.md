@@ -32,13 +32,19 @@ Use natural language such as:
 
 > What tasks are in Upcoming?
 
-If the assistant reports that the response reached the output limit, create tasks in smaller batches or break down one task at a time.
-
 > Find possible duplicate tasks and suggest which ones to keep.
+
+If the assistant reports that the response reached the output limit, create tasks in smaller batches or break down one task at a time.
 
 The AI assistant supports follow-up conversations, so you can refine the current draft or operate on tasks found in the previous response. Generated tasks stay with their conversation round: pending tasks in the current round open by default, older rounds collapse automatically, and added tasks show their project, area, or Inbox destination. Ambiguous create-or-search requests also provide one-click choices. AI is optional and requires an OpenAI-compatible service.
 
 You can also drag Inbox, Today, Upcoming, Anytime, Someday, Logbook, or a specific project, area, or tag from the sidebar into the AI composer. You do not need to grab a precise handle: dropping in the composer adds a temporary constraint chip, while dragging within the sidebar continues to reorder items. Projects and areas replace each other, multiple tags can be combined, and the chips clear after sending.
+
+## What's new in 1.0
+
+Select a project, area, or tag to filter Inbox, Today, Upcoming, Anytime, Someday, or Logbook. Select it again to clear the filter. On desktop, drag the divider to resize the AI panel or double-click to restore the automatic layout.
+
+Open Things Settings → External Agents to install the Codex Skill and configure MCP. The tools can find, create, edit, complete, and reopen tasks, as well as create projects and tags. They do not support deletion. The installation command and MCP configuration may contain your SiYuan API token. Use them only on trusted devices and keep them private. See the [integration guide in Chinese](./docs/agent-integration.zh-CN.md).
 
 ## Requirements
 
@@ -65,7 +71,7 @@ Download `package.zip` from GitHub Releases, extract it to `<SiYuan workspace>/d
 - Click `Things Task Manager` in SiYuan's plugin menu to open settings directly. The Things Dock activates an existing Things tab without resetting its view or search, or opens Today when no tab exists. With **Follow tabs in sidebar** enabled, the document-tree Dock returns to the most recently used document, and clicking a document tab also opens and locates it in the tree. This linkage can be disabled in settings.
 - If the Marketplace download channel is temporarily unavailable, enable and save **Update automatically from GitHub**, or click the refresh icon beside that setting. Startup checks ask before installing; manual checks keep Settings open and use a dedicated card for download, verification, installation, reload progress, cancellation, and retry. After a successful update, **Reopen Things** closes the stale tab, loads the new instance, and restores the sidebar instead of silently replacing the plugin.
 
-The compact settings icon before the version at the bottom of the sidebar opens Things settings directly. Actions sit beside the heading for the feature they affect: Test Connection belongs to the API Settings heading, while provider selection remains a form field. Descriptions use the full row below the heading.
+Open Things Settings from the single button at the bottom of the sidebar. Actions sit beside the heading for the feature they affect: Test Connection belongs to the API Settings heading, while provider selection remains a form field. Descriptions use the full row below the heading.
 
 ## Local development
 
@@ -73,7 +79,7 @@ Task creation uses a compact saving status and retains failed submissions for re
 
 Databases with native rich-text note columns automatically use incremental task saves: only necessary tables are refreshed and changed records written, task/checklist insertion is batched, and empty notes avoid multi-step writes. Startup, sync, structural changes and recovery retain full validation; legacy note documents keep their compatibility path.
 
-Settings uses a fixed-size dialog with category navigation on the left and independently scrolling content on the right. General, Account Authorization, API Settings, Sync and Updates, Data Management, and Support have their own panels. The version stays at the bottom left. Configuration panels show Cancel/Save; Data Management and Support show Close. Save commits only the current category, switching categories retains drafts, and closing/cancelling discards unsaved edits. Saving an account/API page activates that AI method. Login, refresh, connection tests, update checks, feedback and data actions stay beside their related content and execute immediately; cancelling settings does not undo them.
+Settings uses a fixed-size dialog with category navigation on the left and independently scrolling content on the right. General, Account Authorization, API Settings, External Agents, Sync and Updates, Changelog, Data Management, and Support have their own panels. The version stays at the bottom left. Configuration panels show Cancel/Save. External Agents, Changelog, Data Management and Support show Close. Save commits only the current category, switching categories retains drafts, and closing/cancelling discards unsaved edits. Saving an account/API page activates that AI method. Login, refresh, connection tests, update checks, feedback and data actions stay beside their related content and execute immediately; cancelling settings does not undo them.
 
 Account authorization supports ChatGPT device login and existing local Codex login on Windows with the official Codex desktop app installed. ChatGPT uses a separate local profile; credentials are never copied from Codex or saved in synced plugin configuration. Local Codex mode keeps its existing model configuration. ChatGPT supports available-model discovery and supported reasoning efforts. Browser/NAS ChatGPT uses the existing Investment Journal companion service at the same-origin `/investment-ai/v1/` path; that service must already be deployed. API presets include DeepSeek, OpenAI, Qwen, a custom compatible endpoint, and SiYuan configuration. Keys are not copied between providers.
 
@@ -93,7 +99,7 @@ Copy the contents of `dist/` to `<SiYuan workspace>/data/plugins/siyuan-things/`
 
 When developing in a workspace with sync enabled, add `plugins/siyuan-things/**/*` to `<SiYuan workspace>/data/.siyuan/syncignore` so repeated build deployments do not enter sync or trigger plugin reloads. Do not exclude `storage/petal/siyuan-things`; task and settings data should continue to follow the workspace sync configuration.
 
-Releases follow the project's [versioning policy](./docs/versioning.md): during the `0.x` phase, fixes increment the patch version while any new feature increments the minor version.
+Releases follow the project's [versioning policy](./docs/versioning.md): starting with `1.0.0`, compatible fixes increment the patch version, compatible features increment the minor version, and breaking changes increment the major version.
 
 ## AI configuration and privacy
 
@@ -131,7 +137,7 @@ Completing a recurring task in a native table creates its next occurrence and ch
 - Requires SiYuan Note 3.8.8 or later.
 - Development and validation currently focus on Windows desktop. Compatibility reports for other declared platforms are welcome.
 - Mobile layouts have been checked at phone and iPad browser sizes. On-device iPhone/iPad keyboard and back-gesture behavior has not yet been verified.
-- The current Things version appears at the bottom of the sidebar; click it to open the changelog grouped by date and separated into features and bug fixes.
+- Open Things Settings → Changelog to see features and bug fixes grouped by date. The current version appears at the bottom left of Settings.
 - The plugin settings page provides a dedicated Support and Feedback section.
 - Report problems through [GitHub Issues](https://github.com/chengslog/siyuan-things/issues) with the SiYuan version, plugin version, reproduction steps, and safe screenshots. Never include API keys or private task content.
 

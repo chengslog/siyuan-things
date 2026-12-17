@@ -101,24 +101,38 @@
         </button>
       {/each}
     {/if}
+    {#if visibleAreas.length === 0 && orphanProjects.length === 0}
+      <div class="pa-picker__empty">{query.trim() ? "无匹配的项目或区域" : "暂无项目或区域"}</div>
+    {/if}
   </div>
 </div>
 
 <style lang="scss">
   .pa-picker {
-    width: 260px;
+    width: 264px;
 
     &__search {
-      padding: 8px 10px;
-      border-bottom: 1px solid var(--b3-border-color);
+      padding: 2px 2px 8px;
+      border-bottom: 1px solid var(--things-border-subtle);
 
       input {
         width: 100%;
-        border: none;
+        box-sizing: border-box;
+        border: 1px solid var(--things-border-subtle);
+        border-radius: var(--things-radius-sm);
         outline: none;
-        background: transparent;
+        background: var(--things-surface-subtle);
+        padding: 6px 9px;
+        font: inherit;
         font-size: 13px;
-        color: var(--b3-theme-on-surface);
+        color: var(--b3-theme-on-background);
+        transition: border-color var(--things-transition-fast), box-shadow var(--things-transition-fast);
+
+        &:focus {
+          border-color: var(--things-accent);
+          background: var(--b3-theme-background);
+          box-shadow: var(--things-focus-ring);
+        }
 
         &::placeholder {
           color: var(--b3-theme-on-surface-light);
@@ -126,19 +140,29 @@
       }
     }
 
+    &__empty {
+      padding: 16px 8px;
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--b3-theme-on-surface-light);
+    }
+
     &__list {
-      max-height: 300px;
+      max-height: 296px;
       overflow-y: auto;
-      padding: 6px;
+      padding: 6px 0 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
     }
 
     &__separator {
       padding: 8px 10px 4px;
       font-size: 11px;
-      font-weight: 500;
+      font-weight: 600;
       color: var(--b3-theme-on-surface-light);
       text-transform: uppercase;
-      letter-spacing: 0.5px;
+      letter-spacing: 0.04em;
     }
 
     &__option {
@@ -146,17 +170,20 @@
       align-items: center;
       gap: 8px;
       width: 100%;
+      box-sizing: border-box;
       padding: 7px 10px;
       border: none;
-      border-radius: 6px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
       text-align: left;
       color: var(--b3-theme-on-surface);
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &--area {
@@ -169,9 +196,9 @@
       }
 
       &.is-selected {
-        color: var(--b3-theme-primary);
+        color: var(--things-accent-text);
         font-weight: 600;
-        background: var(--b3-theme-primary-light);
+        background: var(--things-accent-soft);
       }
     }
   }

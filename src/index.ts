@@ -18,7 +18,9 @@ import MobileApp from "@/components/MobileApp.svelte";
 import MobileTaskPage from "@/components/MobileTaskPage.svelte";
 import { StoreManager } from "@/stores";
 import { MIGRATION_STAGES, migrationCounts, migrationIssues } from './storage/migrationView';
-import type { ViewType } from "@/types";
+import { CODEX_SKILL_MARKDOWN } from './kernel/skillBundle';
+import { agentBaseUrl, windowsInstallCommand } from './utils/agentInstall';
+import type { StoreEvent, ViewType } from "@/types";
 import { SettingUtils } from "./libs/setting-utils";
 import { ICON_SPRITE, getViewIconId } from "@/icons";
 import { ReminderService } from "@/reminder";
@@ -96,9 +98,13 @@ export default class ThingsPlugin extends Plugin {
   private dockRestoreTimers: number[] = [];
   private dockRestoreRevision = 0;
   private syncInProgress = false;
-  private layoutResetTimers: number[] = [];
   private pluginMenuObserver: MutationObserver | null = null;
   private unsubTaskChange: (() => void) | null = null;
+  private unsubDockRefresh: Array<() => void> = [];
+  private boundBlockIconEvent = (event: any) => this.blockIconEvent(event);
+  private startupUpdateTimer: number | null = null;
+  private pendingExternalEntities = new Set<string>();
+  private activeRenameCleanup: (() => void) | null = null;
   private thingsApp: any = null; // 当前标签页的 Svelte 组件实例
   private mobileApp: any = null; // 移动端 Dock 内的一级导航
   private mobileTaskApp: any = null; // 移动端主界面的独立任务页
@@ -132,10 +138,17 @@ export default class ThingsPlugin extends Plugin {
   private storageRefreshListening = false;
   private storageRefreshBusy = false;
   private storageRefreshWarningShown = false;
+  private kernelChangeListening = false;
+  private kernelChangeRetryTimer: number | null = null;
   private dataServicesReady = false;
   private dataServicesPromise: Promise<void> | null = null;
   private startupTask: Promise<void> | null = null;
   private navigationPriority: { root: HTMLElement; dock: any } | null = null;
+  private createCardCleanup: ((immediate?: boolean) => void) | null = null;
+  private createCardKind: 'project' | 'area' | 'tag' | null = null;
+  private tagPaletteCleanup: ((immediate?: boolean) => void) | null = null;
+  private tagPaletteTagId: string | null = null;
+  private deletingEntityIds = new Set<string>();
 
   public releaseThingsNavigation(root?: HTMLElement) {
     const priority = this.navigationPriority;
@@ -144,6 +157,22 @@ export default class ThingsPlugin extends Plugin {
     priority.dock.clearResponsiveManualOverride?.();
     priority.dock.adjustResponsiveCenterLayout?.();
   }
+
+  // Hand control back to SiYuan from the visible width on a manual resize.
+  private handleDockResizeStart = (event: MouseEvent) => {
+    const surface = this.dockElement;
+    if (event.button !== 0 || !surface || surface.classList.contains('is-user-sized')) return;
+    const left = this.getRuntimeLayout()?.leftDock;
+    const target = event.target as Element;
+    if (!left || !(left.resizeElement?.contains(target) || target.closest?.('.layout__dockresize--lr'))) return;
+    const host = left.layout?.element as HTMLElement;
+    if (!host?.contains(surface) || !surface.getClientRects().length ||
+        (!left.resizeElement?.contains(target) && !host.contains(target))) return;
+    const width = host.clientWidth;
+    if (!width) return;
+    host.style.width = `${width}px`;
+    surface.classList.add('is-user-sized');
+  };
 
   /** Keep pinned navigation before AI while a single Things pane still fits. */
   public preserveThingsNavigation(root: HTMLElement, taskMinimum: number) {
@@ -157,7 +186,9 @@ export default class ThingsPlugin extends Plugin {
     const other = dock === layout?.leftDock ? layout?.rightDock : layout?.leftDock;
     const otherWidth = other?.pin && other?.isPanelVisible?.() && !other?.isFloating?.()
       ? other.layout.element.clientWidth : 0;
-    const width = dock?.getResponsivePreferredSize?.();
+    const preferred = dock?.getResponsivePreferredSize?.();
+    const width = dock === layout?.leftDock && dock?.layout?.element?.clientWidth && !dock.isResponsiveFloating?.()
+      ? Math.min(preferred, dock.layout.element.clientWidth) : preferred;
     // Split editors must retain SiYuan's own minimum-width policy.
     const singlePane = layout?.centerLayout?.children?.length === 1;
     const fits = outer?.element?.clientWidth - width - otherWidth - 24 >= taskMinimum;
@@ -213,8 +244,9 @@ export default class ThingsPlugin extends Plugin {
       document.visibilityState !== 'visible') return;
     // Keep draft baselines stable while the user is editing, picking dates or sorting.
     if (document.querySelector('.task-card.is-expanded, .task-card.is-swipe-selected, .task-card__dropdown, ' +
+      '.entity-notes__editor, .things-create-card, .things-palette-pop, .things-nav-row__input, ' +
       '.project-panel__notes-wrap--editing, .area-panel__notes-wrap--editing, .task-list__heading-input, ' +
-      '.project-menu__popup, .task-card.is-dragging, .is-heading-dragging, .things-drag-indicator, body.things-touch-sorting') ||
+      '.project-menu__popup, .task-card.is-dragging, .is-heading-dragging, .things-drag-indicator, body.things-is-dragging, body.things-touch-sorting') ||
       document.activeElement?.matches('input, textarea, [contenteditable="true"]')) return;
     this.storageRefreshBusy = true;
     try {
@@ -229,6 +261,60 @@ export default class ThingsPlugin extends Plugin {
         this.storageRefreshWarningShown = true;
       }
     } finally { this.storageRefreshBusy = false; }
+  };
+  private refreshDockSections(element: HTMLElement, sections?: Set<string>) {
+    const shouldRenderAll = !sections;
+    let changed = false;
+    if ((shouldRenderAll || sections.has('projects')) && !element.querySelector('#things-projects .things-nav-row__input')) {
+      if (this.renderProjects(element)) changed = true;
+    }
+    if ((shouldRenderAll || sections.has('areas')) && !element.querySelector('#things-areas .things-nav-row__input')) {
+      if (this.renderAreas(element)) changed = true;
+    }
+    if ((shouldRenderAll || sections.has('tags')) && !element.querySelector('#things-tags .things-nav-row__input')) {
+      if (this.renderTags(element)) changed = true;
+    }
+    if (changed || shouldRenderAll || sections?.has('tasks')) {
+      this.updateCounts(element);
+      this.restoreDockActiveState(element);
+    }
+  }
+
+  private handleKernelExternalChange = async (payload?: { entities?: string[] }) => {
+    if (this.unloaded || this.syncInProgress || !this.store) return;
+    if (Array.isArray(payload?.entities)) {
+      for (const entity of payload.entities) this.pendingExternalEntities.add(entity);
+    }
+    const isEditing = !!(
+      document.querySelector('.task-card.is-expanded, .task-card.is-swipe-selected, .task-card__dropdown, ' +
+        '.entity-notes__editor, .things-create-card, .things-palette-pop, .things-nav-row__input, ' +
+        '.project-panel__notes-wrap--editing, .area-panel__notes-wrap--editing, .task-list__heading-input, ' +
+        '.project-menu__popup, .task-card.is-dragging, .is-heading-dragging, .things-drag-indicator, body.things-is-dragging, body.things-touch-sorting') ||
+      document.activeElement?.matches('input, textarea, [contenteditable="true"]')
+    );
+    if (this.storageRefreshBusy || this.store.hasPendingWrites || isEditing) {
+      if (this.kernelChangeRetryTimer !== null) window.clearTimeout(this.kernelChangeRetryTimer);
+      this.kernelChangeRetryTimer = window.setTimeout(() => {
+        this.kernelChangeRetryTimer = null;
+        void this.handleKernelExternalChange();
+      }, 1500);
+      return;
+    }
+    const changedEntities = new Set(this.pendingExternalEntities);
+    this.pendingExternalEntities.clear();
+    this.storageRefreshBusy = true;
+    try {
+      await this.refreshStorage();
+      if (!this.unloaded && !this.isMobileFrontend && this.dockElement &&
+        (changedEntities.has('projects') || changedEntities.has('areas') || changedEntities.has('tags'))) {
+        this.refreshDockSections(this.dockElement, changedEntities);
+      }
+    } catch (error) {
+      if (this.unloaded || this.isDatabaseClosed(error)) return;
+      console.warn('[Things] External change refresh failed:', error);
+    } finally {
+      this.storageRefreshBusy = false;
+    }
   };
   private isDatabaseClosed(error: unknown): boolean {
     return /\bsql:\s*database is closed\b/i.test(error instanceof Error ? error.message : String(error));
@@ -301,14 +387,6 @@ export default class ThingsPlugin extends Plugin {
         await this.activateThingsFromDock(revision);
         if (!this.isDockNavigationCurrent(revision)) return;
         if (this.dockElement) this.setActive(this.dockElement, this.currentThingsView, this.currentThingsViewId);
-        if (!wasDockOpen) {
-          this.layoutResetTimers.forEach(timer => window.clearTimeout(timer));
-          this.layoutResetTimers = [window.setTimeout(() => {
-            if (this.isDockNavigationCurrent(revision) && this.isThingsDockOpen()) {
-              window.dispatchEvent(new CustomEvent('things-reset-layout'));
-            }
-          }, 60)];
-        }
       })().catch(error => {
         if (this.isDockNavigationCurrent(revision)) showMessage(`打开页面失败：${(error as Error).message}`, 7000, 'error');
       });
@@ -494,7 +572,7 @@ export default class ThingsPlugin extends Plugin {
     const detail = (event as CustomEvent).detail || {};
     if (!detail.view) return;
     if (detail.openDock === true && !this.isMobileFrontend) this.openThingsDock();
-    await this.openThingsTab(detail.view, detail.viewId);
+    await this.openThingsTab(detail.view, detail.viewId, detail.searchQuery);
     if (!this.isMobileFrontend && this.dockElement) this.setActive(this.dockElement, detail.view, detail.viewId);
   };
 
@@ -1369,6 +1447,7 @@ export default class ThingsPlugin extends Plugin {
     this.thingsDockType = (dockRegistration.model as any)?.type || this.thingsDockType;
     if (!this.isMobileFrontend) {
       document.addEventListener("click", this.handleThingsDockButtonClick, true);
+      document.addEventListener("mousedown", this.handleDockResizeStart, true);
       document.addEventListener("click", this.handleThingsTabClick, true);
       this.eventBus.on('switch-protyle', this.handleDocumentTabSwitch);
     }
@@ -1382,29 +1461,30 @@ export default class ThingsPlugin extends Plugin {
       },
     });
 
-    this.eventBus.on("click-blockicon", this.blockIconEvent.bind(this));
+    this.eventBus.on("click-blockicon", this.boundBlockIconEvent);
     this.eventBus.on("sync-start", this.handleSyncStart);
     this.eventBus.on("sync-end", this.handleSyncEnd);
     this.eventBus.on("sync-fail", this.handleSyncEnd);
 
-    // 面板级导航（如项目删除后跳回收件箱）：组件 dispatch window 事件，外壳执行切换
-    window.addEventListener("things-navigate", this.handleThingsNavigate);
+    // 面板级导航（如项目删除后跳回收件箱）：移动端由 MobileApp.svelte 监听，桌面端由外壳接管
+    if (!this.isMobileFrontend) {
+      window.addEventListener("things-navigate", this.handleThingsNavigate);
+    }
 
-    // 项目/区域变更 → 侧边栏实时刷新（改名、删除、完成、暂停都同步）
-    const refreshDock = () => {
+    // 项目/区域/标签变更 → 仅在结构性字段变化时局部刷新对应侧栏分组（忽略折叠态/备注更新与落盘确认事件）
+    const refreshDock = (section: 'projects' | 'areas' | 'tags') => (event: StoreEvent) => {
+      if (event.type === 'add' || event.type === 'update' || event.type === 'delete') return;
       if (this.isMobileFrontend) {
         this.mobileApp?.refresh?.();
       } else if (this.dockElement) {
-        this.renderProjects(this.dockElement);
-        this.renderAreas(this.dockElement);
-        this.renderTags(this.dockElement);
-        this.updateCounts(this.dockElement);
-        this.restoreDockActiveState(this.dockElement);
+        this.refreshDockSections(this.dockElement, new Set([section]));
       }
     };
-    this.store.projects.on(refreshDock);
-    this.store.areas.on(refreshDock);
-    this.store.tags.on(refreshDock);
+    this.unsubDockRefresh = [
+      this.store.projects.on(refreshDock('projects')),
+      this.store.areas.on(refreshDock('areas')),
+      this.store.tags.on(refreshDock('tags')),
+    ];
 
     this.settingUtils = new SettingUtils({
       plugin: this,
@@ -1497,7 +1577,8 @@ export default class ThingsPlugin extends Plugin {
       this.settingUtils.addItem({ key, value, type: 'textinput', title: key, description: '' });
     }
 
-    this.unsubTaskChange = this.store.tasks.on(() => {
+    this.unsubTaskChange = this.store.tasks.on((event: StoreEvent) => {
+      if (event.type === 'add' || event.type === 'update' || event.type === 'delete') return;
       if (this.isMobileFrontend) {
         this.mobileApp?.refresh?.();
       } else if (this.dockElement) {
@@ -1516,7 +1597,12 @@ export default class ThingsPlugin extends Plugin {
       this.storageRefreshListening = true;
     }
     if (this.storageRefreshTimer === null) {
-      this.storageRefreshTimer = window.setInterval(() => void this.handleStorageFocus(), 15000);
+      // 焦点切换、可见性恢复与 sync-end 已触发即时刷新；后台兜底轮询放宽至 60s，减少空闲期读库与写锁争用
+      this.storageRefreshTimer = window.setInterval(() => void this.handleStorageFocus(), 60000);
+    }
+    if (!this.kernelChangeListening && this.kernel?.rpc?.bind) {
+      this.kernel.rpc.bind('things:external-change', this.handleKernelExternalChange);
+      this.kernelChangeListening = true;
     }
     // SiYuan waits for layout callbacks before mounting plugin docks. Let it
     // render the entry immediately while network-backed data loads separately.
@@ -1544,7 +1630,10 @@ export default class ThingsPlugin extends Plugin {
     }
     if (!this.isMobileFrontend) this.scheduleDockRestoreAfterSync();
     if (!this.isMobileFrontend && !this.githubUpdateCompletionPending && this.settingUtils.get("githubAutoUpdate") === true) {
-      window.setTimeout(() => void this.checkGitHubUpdateOnStartup(), 1200);
+      this.startupUpdateTimer = window.setTimeout(() => {
+        this.startupUpdateTimer = null;
+        if (!this.unloaded) void this.checkGitHubUpdateOnStartup();
+      }, 1200);
     }
 
     // A completed update owns the next navigation decision. Keep the workspace
@@ -1586,6 +1675,15 @@ export default class ThingsPlugin extends Plugin {
   async onunload() {
     console.log("[Things] Plugin unloaded");
     this.unloaded = true;
+    this.activeRenameCleanup?.();
+    this.activeRenameCleanup = null;
+    if (this.startupUpdateTimer !== null) {
+      window.clearTimeout(this.startupUpdateTimer);
+      this.startupUpdateTimer = null;
+    }
+    this.pendingExternalEntities.clear();
+    this.closeCreateCard(true);
+    this.closeTagPalette(true);
     this.cancelDockNavigation();
     this.sidebarFollowRevision++;
     for (const dispose of this.accountSettingsDisposers) dispose();
@@ -1597,6 +1695,12 @@ export default class ThingsPlugin extends Plugin {
     this.storageRefreshListening = false;
     if (this.storageRefreshTimer !== null) window.clearInterval(this.storageRefreshTimer);
     this.storageRefreshTimer = null;
+    if (this.kernelChangeRetryTimer !== null) window.clearTimeout(this.kernelChangeRetryTimer);
+    this.kernelChangeRetryTimer = null;
+    if (this.kernelChangeListening && this.kernel?.rpc?.unbind) {
+      this.kernel.rpc.unbind('things:external-change', this.handleKernelExternalChange);
+      this.kernelChangeListening = false;
+    }
     const preserveUpdateHandoff = this.githubUpdateHandoffActive && this.githubUpdateDialogs.size > 0;
     if (preserveUpdateHandoff) {
       // The initiating instance owns the visible update flow until the new
@@ -1624,16 +1728,16 @@ export default class ThingsPlugin extends Plugin {
     this.pluginMenuObserver?.disconnect();
     this.pluginMenuObserver = null;
     document.removeEventListener("click", this.handleThingsDockButtonClick, true);
+    document.removeEventListener("mousedown", this.handleDockResizeStart, true);
     document.removeEventListener("click", this.handleThingsTabClick, true);
     this.eventBus.off('switch-protyle', this.handleDocumentTabSwitch);
+    this.eventBus.off("click-blockicon", this.boundBlockIconEvent);
     window.removeEventListener("things-navigate", this.handleThingsNavigate);
     this.eventBus.off("sync-start", this.handleSyncStart);
     this.eventBus.off("sync-end", this.handleSyncEnd);
     this.eventBus.off("sync-fail", this.handleSyncEnd);
     // 不清除带有效期的恢复意图：同步结果导致插件重载时由新实例接手。
     this.cancelDockRestoreTimers();
-    this.layoutResetTimers.forEach((timer) => window.clearTimeout(timer));
-    this.layoutResetTimers = [];
 
     // 停止提醒服务
     this.reminderService?.stop();
@@ -1643,6 +1747,8 @@ export default class ThingsPlugin extends Plugin {
       this.unsubTaskChange();
       this.unsubTaskChange = null;
     }
+    for (const unsub of this.unsubDockRefresh) unsub();
+    this.unsubDockRefresh = [];
 
   }
 
@@ -1872,9 +1978,7 @@ export default class ThingsPlugin extends Plugin {
       <div class="things-nav__footer">
         <button type="button" class="things-nav__settings" data-footer-action="settings" title="打开 Things 设置" aria-label="打开 Things 设置">
           <svg aria-hidden="true" focusable="false"><use xlink:href="#iconSettings"></use></svg>
-        </button>
-        <button type="button" class="things-nav__version" data-footer-action="changelog" title="查看更新日志">
-          Things v${__PLUGIN_VERSION__}
+          <span>Things 设置</span>
         </button>
       </div>
     </div>`;
@@ -1918,41 +2022,41 @@ export default class ThingsPlugin extends Plugin {
       });
     });
 
-    // 添加项目/区域/标签：弹出悬浮创建卡片
+    // 添加项目/区域/标签：弹出悬浮创建卡片（再次点击同类加号自动收起）
     element.querySelectorAll('.things-nav__add').forEach(el => {
+      el.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+      });
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         const type = (el as HTMLElement).dataset.add as 'project' | 'area' | 'tag';
-        if (type) {
-          this.showCreateCard(element, type, el as HTMLElement);
+        if (!type) return;
+        if (this.createCardKind === type) {
+          this.closeCreateCard();
+          return;
         }
+        this.showCreateCard(element, type, el as HTMLElement);
       });
     });
 
-    element.querySelector('[data-footer-action="changelog"]')?.addEventListener('click', () => {
-      this.openChangelogDialog();
-    });
     element.querySelector('[data-footer-action="settings"]')?.addEventListener('click', () => {
       this.openSetting();
     });
   }
 
-  private openChangelogDialog() {
-    new Dialog({
-      title: `Things v${__PLUGIN_VERSION__} 更新日志`,
-      content: `<div class="b3-typography" style="padding: 20px; max-height: 70vh; overflow: auto;">${renderMarkdown(__PLUGIN_CHANGELOG__)}</div>`,
-      width: "680px",
-    });
-  }
-
   /**
-   * 渲染项目列表
+   * 渲染项目列表（返回是否实际重建 DOM；仅折叠态/备注/标题变化时跳过重建）
    */
-  private renderProjects(element: HTMLElement) {
-    const container = element.querySelector('#things-projects');
-    if (!container) return;
+  private renderProjects(element: HTMLElement, force = false): boolean {
+    const container = element.querySelector<HTMLElement>('#things-projects');
+    if (!container) return false;
 
-    const projects = this.store.projects.getActiveProjects().sort((a, b) => a.order - b.order);
+    const allProjects = this.store.projects.getAll().sort((a, b) => a.order - b.order);
+    const sig = JSON.stringify(allProjects.map((item) => [item.id, item.name, item.status, item.areaId || '', item.order]));
+    if (!force && container.dataset.renderSig === sig) return false;
+    container.dataset.renderSig = sig;
+
+    const projects = allProjects.filter((item) => item.status === 'active');
     const fragment = document.createDocumentFragment();
 
     for (const p of projects) {
@@ -1963,8 +2067,15 @@ export default class ThingsPlugin extends Plugin {
       row.title = '单击打开 · 拖动排序或添加到 AI';
       // 仅静态图标骨架使用 innerHTML；所有持久化数据都通过 DOM 属性或 textContent 写入。
       row.innerHTML = `
-        <svg class="things-nav__icon things-nav__icon--sm"><use xlink:href="#iconThingsFolder"></use></svg>
+        <span class="things-nav-ring" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16">
+            <circle class="things-nav-ring__track" cx="8" cy="8" r="5.8" fill="none" stroke-width="1.8"></circle>
+            <circle class="things-nav-ring__arc" cx="8" cy="8" r="5.8" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="36.442" stroke-dashoffset="36.442" transform="rotate(-90 8 8)"></circle>
+            <path class="things-nav-ring__check" d="M5.4 8.2l1.7 1.7 3.5-3.5" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+        </span>
         <span class="things-nav__label things-nav-row__name"></span>
+        <span class="things-nav-row__count"></span>
         <span class="things-nav-row__edit" title="重命名项目"><svg><use xlink:href="#iconThingsPencil"></use></svg></span>
         <span class="things-nav-row__del" title="删除项目">×</span>
       `;
@@ -1980,7 +2091,9 @@ export default class ThingsPlugin extends Plugin {
       fragment.appendChild(empty);
     }
 
+    const previousProjectIds = this.captureHydratedRowIds(container);
     container.replaceChildren(fragment);
+    this.animateNewSidebarRows(container, previousProjectIds);
 
     container.querySelectorAll('.things-nav-row').forEach(el => {
       const node = el as HTMLElement;
@@ -1996,7 +2109,12 @@ export default class ThingsPlugin extends Plugin {
       });
 
       // ✎ 按钮 → 内联改名
-      node.querySelector('.things-nav-row__edit')?.addEventListener('click', (e) => {
+      const editBtn = node.querySelector('.things-nav-row__edit');
+      editBtn?.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      editBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
         this.startRowRename(element, node, id, 'project');
       });
@@ -2006,16 +2124,21 @@ export default class ThingsPlugin extends Plugin {
       if (project) node.dataset.aiContext = JSON.stringify({ kind: 'project', id, value: project.name, label: `项目 · ${project.name}` });
     });
     this.bindSectionDragSort(container, 'project');
+    this.updateEntityIndicators(element);
+    return true;
   }
 
   /**
-   * 渲染区域列表
+   * 渲染区域列表（返回是否实际重建 DOM；仅折叠态/备注变化时跳过重建）
    */
-  private renderAreas(element: HTMLElement) {
-    const container = element.querySelector('#things-areas');
-    if (!container) return;
+  private renderAreas(element: HTMLElement, force = false): boolean {
+    const container = element.querySelector<HTMLElement>('#things-areas');
+    if (!container) return false;
 
     const areas = this.store.areas.getAll().sort((a, b) => a.order - b.order);
+    const sig = JSON.stringify(areas.map((item) => [item.id, item.name, item.order]));
+    if (!force && container.dataset.renderSig === sig) return false;
+    container.dataset.renderSig = sig;
     const fragment = document.createDocumentFragment();
 
     for (const a of areas) {
@@ -2027,6 +2150,7 @@ export default class ThingsPlugin extends Plugin {
       row.innerHTML = `
         <svg class="things-nav__icon things-nav__icon--sm"><use xlink:href="#iconThingsLayers"></use></svg>
         <span class="things-nav__label things-nav-row__name"></span>
+        <span class="things-nav-row__count"></span>
         <span class="things-nav-row__edit" title="重命名区域"><svg><use xlink:href="#iconThingsPencil"></use></svg></span>
         <span class="things-nav-row__del" title="删除区域">×</span>
       `;
@@ -2042,7 +2166,9 @@ export default class ThingsPlugin extends Plugin {
       fragment.appendChild(empty);
     }
 
+    const previousAreaIds = this.captureHydratedRowIds(container);
     container.replaceChildren(fragment);
+    this.animateNewSidebarRows(container, previousAreaIds);
 
     container.querySelectorAll('.things-nav-row').forEach(el => {
       const node = el as HTMLElement;
@@ -2058,7 +2184,12 @@ export default class ThingsPlugin extends Plugin {
       });
 
       // ✎ 按钮 → 内联改名
-      node.querySelector('.things-nav-row__edit')?.addEventListener('click', (e) => {
+      const editBtn = node.querySelector('.things-nav-row__edit');
+      editBtn?.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      editBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
         this.startRowRename(element, node, id, 'area');
       });
@@ -2068,14 +2199,21 @@ export default class ThingsPlugin extends Plugin {
       if (area) node.dataset.aiContext = JSON.stringify({ kind: 'area', id, value: area.name, label: `区域 · ${area.name}` });
     });
     this.bindSectionDragSort(container, 'area');
+    this.updateEntityIndicators(element);
+    return true;
   }
 
   /**
-   * 渲染标签列表（树形：子标签缩进；点击进入标签视图，右键打开管理菜单）
+   * 渲染标签列表（树形：子标签缩进；返回是否实际重建 DOM）
    */
-  private renderTags(element: HTMLElement) {
-    const container = element.querySelector('#things-tags');
-    if (!container) return;
+  private renderTags(element: HTMLElement, force = false): boolean {
+    const container = element.querySelector<HTMLElement>('#things-tags');
+    if (!container) return false;
+
+    const allTags = this.store.tags.getAll().sort((a, b) => a.order - b.order);
+    const sig = JSON.stringify(allTags.map((item) => [item.id, item.name, item.color || '', item.parentId || '', item.order]));
+    if (!force && container.dataset.renderSig === sig) return false;
+    container.dataset.renderSig = sig;
 
     const roots = this.store.tags.getRootTags().sort((a, b) => a.order - b.order);
     const fragment = document.createDocumentFragment();
@@ -2102,6 +2240,9 @@ export default class ThingsPlugin extends Plugin {
         label.className = 'things-nav__label things-nav-row__name';
         label.textContent = String(t.name || '');
 
+        const count = document.createElement('span');
+        count.className = 'things-nav-row__count';
+
         const edit = document.createElement('span');
         edit.className = 'things-nav-row__edit';
         edit.title = '重命名标签';
@@ -2112,7 +2253,7 @@ export default class ThingsPlugin extends Plugin {
         remove.title = '删除标签';
         remove.textContent = '×';
 
-        row.append(dot, label, edit, remove);
+        row.append(dot, label, count, edit, remove);
         fragment.appendChild(row);
         const children = this.store.tags.getChildTags(t.id).sort((a, b) => a.order - b.order);
         if (children.length) renderLevel(children, depth + 1);
@@ -2127,7 +2268,9 @@ export default class ThingsPlugin extends Plugin {
       fragment.appendChild(empty);
     }
 
+    const previousTagIds = this.captureHydratedRowIds(container);
     container.replaceChildren(fragment);
+    this.animateNewSidebarRows(container, previousTagIds);
 
     container.querySelectorAll('.things-tag-row').forEach(el => {
       const row = el as HTMLElement;
@@ -2143,14 +2286,27 @@ export default class ThingsPlugin extends Plugin {
       });
 
       // ✎ 按钮 → 内联改名
-      row.querySelector('.things-nav-row__edit')?.addEventListener('click', (e) => {
+      const editBtn = row.querySelector('.things-nav-row__edit');
+      editBtn?.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      editBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
         this.startRowRename(element, row, id, 'tag');
       });
 
-      // 点色点 → 调色板
-      row.querySelector('.things-tag-row__dot')?.addEventListener('click', (e) => {
+      // 点色点 → 调色板（再次点击同一色点可收起）
+      const dotBtn = row.querySelector('.things-tag-row__dot');
+      dotBtn?.addEventListener('mousedown', (e) => {
         e.stopPropagation();
+      });
+      dotBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this.tagPaletteTagId === id) {
+          this.closeTagPalette();
+          return;
+        }
         this.showTagPalette(row, id);
       });
 
@@ -2159,6 +2315,8 @@ export default class ThingsPlugin extends Plugin {
       if (tag) row.dataset.aiContext = JSON.stringify({ kind: 'tag', id, value: tag.name, label: `标签 · ${tag.name}` });
     });
     this.bindSectionDragSort(container, 'tag');
+    this.updateEntityIndicators(element);
+    return true;
   }
 
   /**
@@ -2208,85 +2366,129 @@ export default class ThingsPlugin extends Plugin {
   }
 
   private startSectionDrag(startEv: MouseEvent, node: HTMLElement, container: HTMLElement, kind: 'area' | 'project' | 'tag', rowSel: string, canSort: boolean) {
+    type DragBlock = {
+      root: HTMLElement;
+      nodes: HTMLElement[];
+      top: number;
+      bottom: number;
+      height: number;
+      centerY: number;
+    };
+
     const startX = startEv.clientX;
     const startY = startEv.clientY;
     const rect = node.getBoundingClientRect();
-    const offsetX = startX - rect.left;
-    const offsetY = startY - rect.top;
-    const itemH = rect.height;
+    const scrollEl = container.closest('.things-nav__scroll') as HTMLElement | null;
+
+    // 构建排序块（标签根项连同其缩进子标签作为整体移动，避免层级错乱）
+    const rootEls = Array.from(container.querySelectorAll(rowSel)) as HTMLElement[];
+    const cTop0 = container.getBoundingClientRect().top;
+    const blocks: DragBlock[] = rootEls.map((rootEl) => {
+      const nodes: HTMLElement[] = [rootEl];
+      if (kind === 'tag') {
+        let sib = rootEl.nextElementSibling as HTMLElement | null;
+        while (sib && sib.classList.contains('things-tag-row') && !sib.classList.contains('things-tag-row--root')) {
+          nodes.push(sib);
+          sib = sib.nextElementSibling as HTMLElement | null;
+        }
+      }
+      const firstRect = nodes[0].getBoundingClientRect();
+      const lastRect = nodes[nodes.length - 1].getBoundingClientRect();
+      const top = firstRect.top - cTop0;
+      const bottom = lastRect.bottom - cTop0;
+      const height = bottom - top;
+      return { root: rootEl, nodes, top, bottom, height, centerY: top + height / 2 };
+    });
+
+    const origIdx = blocks.findIndex(b => b.root === node);
+    const draggedBlock = origIdx >= 0 ? blocks[origIdx] : null;
+    const peerBlocks = blocks.filter((_, idx) => idx !== origIdx);
+    const draggedPitch = draggedBlock
+      ? (origIdx < blocks.length - 1
+          ? blocks[origIdx + 1].top - draggedBlock.top
+          : origIdx > 0
+            ? draggedBlock.bottom - blocks[origIdx - 1].bottom
+            : draggedBlock.height + 2)
+      : rect.height + 2;
+    const draggedNodes = draggedBlock ? draggedBlock.nodes : [node];
+    const originalIds = blocks.map(b => b.root.dataset.id!).filter(Boolean);
+
     let dragging = false;
+    let finished = false;
     let ghost: HTMLElement | null = null;
     let indicator: HTMLElement | null = null;
     let aiDropTarget: HTMLElement | null = null;
     let insertIdx = -1;
+    let lastX = startX;
+    let lastY = startY;
+    let autoScrollRaf = 0;
 
-    const rows = () => Array.from(container.querySelectorAll(rowSel)) as HTMLElement[];
-    const others0 = rows().filter(r => r !== node);
-    // 起始中心位置用于落点判定（不受挤占位移影响，避免反馈抖动）
-    const centers0 = others0.map(r => {
-      const rc = r.getBoundingClientRect();
-      return rc.top + rc.height / 2;
-    });
+    const isNearSourceList = (clientX: number, clientY: number): boolean => {
+      if (!canSort || origIdx < 0) return false;
+      const cRect = container.getBoundingClientRect();
+      return clientX >= cRect.left - 56 && clientX <= cRect.right + 56 &&
+        clientY >= cRect.top - 32 && clientY <= cRect.bottom + 32;
+    };
 
-    const layout = (pointerY: number) => {
-      if (!canSort) return;
-      // 目标插入索引（相对"去除源"的列表）；源的最终全局位置即 idx
-      let idx = others0.length;
-      for (let i = 0; i < centers0.length; i++) {
-        if (pointerY < centers0[i]) { idx = i; break; }
+    const clearPeerShifts = () => {
+      for (const block of peerBlocks) {
+        for (const el of block.nodes) el.style.transform = '';
+      }
+    };
+
+    const applyLayout = (pointerY: number) => {
+      if (!canSort || origIdx < 0) return;
+      const cRect = container.getBoundingClientRect();
+      const localY = pointerY - cRect.top;
+      let idx = peerBlocks.length;
+      for (let i = 0; i < peerBlocks.length; i++) {
+        if (localY < peerBlocks[i].centerY) { idx = i; break; }
       }
       if (idx === insertIdx) return;
       insertIdx = idx;
 
-      // 挤占动画：原位置与目标位置之间的邻居平移一个槽位，空槽"流"向落点
-      const all = rows();
-      const origFull = all.indexOf(node);
-      const targetFull = idx;
-      all.forEach((r, full) => {
-        if (r === node) return;
+      // 邻居平滑平移一个精确槽距；空槽流向目标位置
+      const shiftedPeers: Array<{ top: number; bottom: number }> = [];
+      blocks.forEach((block, full) => {
+        if (full === origIdx) return;
         let shift = 0;
-        if (targetFull > origFull && full > origFull && full <= targetFull) shift = -itemH; // 向下拖：中间的上去
-        else if (targetFull < origFull && full >= targetFull && full < origFull) shift = itemH; // 向上拖：中间的下来
-        r.style.transform = shift ? `translateY(${shift}px)` : '';
+        if (idx > origIdx && full > origIdx && full <= idx) shift = -draggedPitch;
+        else if (idx < origIdx && full >= idx && full < origIdx) shift = draggedPitch;
+        const tx = shift ? `translate3d(0, ${shift}px, 0)` : '';
+        for (const el of block.nodes) el.style.transform = tx;
+        shiftedPeers.push({ top: block.top + shift, bottom: block.bottom + shift });
       });
 
-      // 指引线落在挤占后布局的目标槽位边界
+      // 直接基于目标槽位最终几何坐标定位指引线，避免读取过渡中途的陈旧 DOMRect
       if (indicator) {
-        const others = rows().filter(r => r !== node);
-        const cRect = container.getBoundingClientRect();
         let y: number;
-        if (others.length === 0) {
-          y = cRect.top;
+        if (shiftedPeers.length === 0) {
+          y = draggedBlock ? draggedBlock.height / 2 : 0;
         } else if (idx <= 0) {
-          y = others[0].getBoundingClientRect().top - 4;
-        } else if (idx >= others.length) {
-          y = others[others.length - 1].getBoundingClientRect().bottom + 4;
+          y = Math.max(0, shiftedPeers[0].top / 2);
+        } else if (idx >= shiftedPeers.length) {
+          y = shiftedPeers[shiftedPeers.length - 1].bottom + Math.min(draggedPitch / 2, 16);
         } else {
-          y = (others[idx - 1].getBoundingClientRect().bottom + others[idx].getBoundingClientRect().top) / 2;
+          y = (shiftedPeers[idx - 1].bottom + shiftedPeers[idx].top) / 2;
         }
-        indicator.style.top = `${y - cRect.top}px`;
+        indicator.style.top = `${Math.round(y)}px`;
       }
     };
 
-    const onMove = (ev: MouseEvent) => {
-      if (!dragging) {
-        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return; // 阈值：区分点击与拖动
-        dragging = true;
-        ghost = node.cloneNode(true) as HTMLElement;
-        ghost.classList.add('things-drag-ghost');
-        ghost.style.width = `${rect.width}px`;
-        document.body.appendChild(ghost);
-        node.style.visibility = 'hidden';
-        node.classList.add('is-ai-context-dragging');
-        if (canSort) {
-          indicator = document.createElement('div');
-          indicator.className = 'things-drag-indicator';
-          container.appendChild(indicator);
-        }
+    const stopAutoScroll = () => {
+      if (autoScrollRaf) {
+        window.cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = 0;
       }
-      ghost!.style.left = `${ev.clientX - offsetX}px`;
-      ghost!.style.top = `${ev.clientY - offsetY}px`;
-      const pointerTarget = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+    };
+
+    const updatePointer = (clientX: number, clientY: number) => {
+      if (!ghost) return;
+      const dx = clientX - startX;
+      const dy = clientY - startY;
+      ghost.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.015)`;
+
+      const pointerTarget = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
       const nextAiTarget = pointerTarget?.closest('.ai-chat__input-container') as HTMLElement | null;
       if (nextAiTarget !== aiDropTarget) {
         aiDropTarget?.classList.remove('is-context-drop');
@@ -2294,42 +2496,133 @@ export default class ThingsPlugin extends Plugin {
         aiDropTarget?.classList.add('is-context-drop');
       }
 
-      const inSourceList = !!pointerTarget && container.contains(pointerTarget);
-      ghost!.classList.toggle('is-ai-context-target', !!aiDropTarget);
-      if (indicator) indicator.style.display = inSourceList && !aiDropTarget ? '' : 'none';
+      const inSourceList = !aiDropTarget && isNearSourceList(clientX, clientY);
+      ghost.classList.toggle('is-ai-context-target', !!aiDropTarget);
+      if (indicator) indicator.style.display = inSourceList ? '' : 'none';
 
-      if (inSourceList && !aiDropTarget) {
-        layout(ev.clientY);
-      } else {
+      if (inSourceList) {
+        applyLayout(clientY);
+      } else if (insertIdx !== -1) {
         insertIdx = -1;
-        rows().forEach(r => { r.style.transform = ''; });
+        clearPeerShifts();
       }
     };
 
-    const onUp = async (ev: MouseEvent) => {
+    const tickAutoScroll = () => {
+      if (!dragging || finished || !scrollEl || aiDropTarget) {
+        autoScrollRaf = 0;
+        return;
+      }
+      const sRect = scrollEl.getBoundingClientRect();
+      const edge = 36;
+      let delta = 0;
+      if (lastX >= sRect.left - 40 && lastX <= sRect.right + 40) {
+        if (lastY < sRect.top + edge && scrollEl.scrollTop > 0) {
+          const ratio = Math.min(1, (sRect.top + edge - lastY) / edge);
+          delta = -Math.ceil(3 + ratio * 9);
+        } else if (lastY > sRect.bottom - edge && scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight) {
+          const ratio = Math.min(1, (lastY - (sRect.bottom - edge)) / edge);
+          delta = Math.ceil(3 + ratio * 9);
+        }
+      }
+      if (delta !== 0) {
+        scrollEl.scrollTop += delta;
+        updatePointer(lastX, lastY);
+        autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+      } else {
+        autoScrollRaf = 0;
+      }
+    };
+
+    const ensureAutoScroll = () => {
+      if (!autoScrollRaf && scrollEl && dragging && !finished) {
+        autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const cleanupVisuals = (restoreNodes = true) => {
+      stopAutoScroll();
+      document.body.classList.remove('things-is-dragging');
+      aiDropTarget?.classList.remove('is-context-drop');
+      ghost?.remove();
+      indicator?.remove();
+      ghost = null;
+      indicator = null;
+      if (restoreNodes) {
+        for (const el of draggedNodes) el.style.visibility = '';
+        node.classList.remove('is-ai-context-dragging');
+        clearPeerShifts();
+      }
+    };
+
+    const detach = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onCancel);
+    };
+
+    const onCancel = () => {
+      if (finished) return;
+      finished = true;
+      detach();
+      if (dragging) cleanupVisuals(true);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        onCancel();
+      }
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (finished) return;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+        dragging = true;
+        ghost = node.cloneNode(true) as HTMLElement;
+        ghost.classList.remove('is-active');
+        ghost.classList.add('things-drag-ghost');
+        ghost.style.left = `${rect.left}px`;
+        ghost.style.top = `${rect.top}px`;
+        ghost.style.width = `${rect.width}px`;
+        ghost.style.height = `${rect.height}px`;
+        ghost.style.transform = 'translate3d(0, 0, 0) scale(1.015)';
+        document.body.appendChild(ghost);
+        document.body.classList.add('things-is-dragging');
+        for (const el of draggedNodes) el.style.visibility = 'hidden';
+        node.classList.add('is-ai-context-dragging');
+        if (canSort) {
+          indicator = document.createElement('div');
+          indicator.className = 'things-drag-indicator';
+          container.appendChild(indicator);
+        }
+      }
+      updatePointer(ev.clientX, ev.clientY);
+      ensureAutoScroll();
+    };
+
+    const onUp = async (ev: MouseEvent) => {
+      if (finished) return;
+      finished = true;
+      detach();
       if (!dragging) return;
+
       node.dataset.justDragged = '1'; // 抑制本次拖拽后的 click（避免误触导航）
-      // 松手在 AI/空白处时不会产生该行的 click，下一轮清掉标记，避免吞掉之后的正常单击。
       window.setTimeout(() => {
         if (node.dataset.justDragged === '1') delete node.dataset.justDragged;
       }, 0);
 
       const pointerTarget = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
       const droppedOnAi = pointerTarget?.closest('.ai-chat__input-container') as HTMLElement | null;
-      const droppedInSourceList = !!pointerTarget && container.contains(pointerTarget);
-      if (droppedInSourceList && canSort) layout(ev.clientY);
-
-      // 清理视觉状态
-      aiDropTarget?.classList.remove('is-context-drop');
-      ghost?.remove();
-      indicator?.remove();
-      node.style.visibility = '';
-      node.classList.remove('is-ai-context-dragging');
-      rows().forEach(r => { r.style.transform = ''; });
+      const droppedInSourceList = !droppedOnAi && isNearSourceList(ev.clientX, ev.clientY);
+      if (droppedInSourceList && canSort) applyLayout(ev.clientY);
 
       if (droppedOnAi && node.dataset.aiContext) {
+        cleanupVisuals(true);
         try {
           const context = JSON.parse(node.dataset.aiContext) as AIComposerContext;
           window.dispatchEvent(new CustomEvent(AI_CONTEXT_DROP_EVENT, { detail: { context } }));
@@ -2339,28 +2632,69 @@ export default class ThingsPlugin extends Plugin {
         return;
       }
 
-      if (!droppedInSourceList || !canSort || insertIdx < 0) return;
+      if (!droppedInSourceList || !canSort || insertIdx < 0 || origIdx < 0) {
+        cleanupVisuals(true);
+        return;
+      }
 
-      // 仅在原列表内松手时按新序列重写 order。
-      const others = rows().filter(r => r !== node);
       const newIds: string[] = [];
-      others.forEach((r, i) => {
+      peerBlocks.forEach((b, i) => {
         if (i === insertIdx) newIds.push(node.dataset.id!);
-        newIds.push(r.dataset.id!);
+        newIds.push(b.root.dataset.id!);
       });
-      if (insertIdx >= others.length) newIds.push(node.dataset.id!);
-      await this.reorderSection(kind, newIds);
+      if (insertIdx >= peerBlocks.length) newIds.push(node.dataset.id!);
+
+      const changed = newIds.length === originalIds.length && newIds.some((id, idx) => id !== originalIds[idx]);
+      if (!changed) {
+        cleanupVisuals(true);
+        return;
+      }
+
+      // 先销毁幽灵与指引线，立即批量提交（乐观同步触发单次重渲染，避免原 DOM 先闪回旧位）
+      cleanupVisuals(false);
+      try {
+        await this.reorderSection(kind, newIds);
+      } catch (error) {
+        console.error('[Things] Failed to reorder sidebar section:', error);
+        showMessage('排序保存失败，请重试', 4000, 'error');
+        if (this.dockElement) {
+          if (kind === 'area') this.renderAreas(this.dockElement, true);
+          else if (kind === 'project') this.renderProjects(this.dockElement, true);
+          else this.renderTags(this.dockElement, true);
+          this.restoreDockActiveState(this.dockElement);
+        }
+      }
     };
 
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onCancel);
   }
 
   private async reorderSection(kind: 'area' | 'project' | 'tag', ids: string[]) {
-    for (let i = 0; i < ids.length; i++) {
-      if (kind === 'area') await this.store.areas.updateArea(ids[i], { order: i });
-      else if (kind === 'project') await this.store.projects.updateProject(ids[i], { order: i });
-      else await this.store.tags.updateTag(ids[i], { order: i });
+    const now = Date.now();
+    if (kind === 'area') {
+      await this.store.areas.batch(() => {
+        ids.forEach((id, order) => {
+          const item = this.store.areas.get(id);
+          if (item) { item.order = order; item.updated = now; }
+        });
+      });
+    } else if (kind === 'project') {
+      await this.store.projects.batch(() => {
+        ids.forEach((id, order) => {
+          const item = this.store.projects.get(id);
+          if (item) { item.order = order; item.updated = now; }
+        });
+      });
+    } else {
+      await this.store.tags.batch(() => {
+        ids.forEach((id, order) => {
+          const item = this.store.tags.get(id);
+          if (item) item.order = order;
+        });
+      });
     }
   }
 
@@ -2368,12 +2702,90 @@ export default class ThingsPlugin extends Plugin {
    * 悬浮创建卡片（项目/区域/标签统一逻辑）：
    * 弹在侧边栏右缘外，输入框/下拉框等宽；无取消按钮——点卡片外任意处即取消，Enter 创建。
    */
-  private closeCreateCard() {
-    document.getElementById('things-create-card')?.remove();
+  private prefersReducedMotion(): boolean {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  private captureHydratedRowIds(container: Element): Set<string> | null {
+    const el = container as HTMLElement;
+    if (!this.dataServicesReady || el.dataset.hydrated !== '1') return null;
+    return new Set(
+      Array.from(container.querySelectorAll<HTMLElement>('.things-nav-row[data-id]'))
+        .map(node => node.dataset.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+  }
+
+  private animateNewSidebarRows(container: Element, previousIds: Set<string> | null) {
+    const el = container as HTMLElement;
+    if (this.dataServicesReady) el.dataset.hydrated = '1';
+    if (!previousIds || this.prefersReducedMotion()) return;
+    const added = Array.from(container.querySelectorAll<HTMLElement>('.things-nav-row[data-id]'))
+      .filter(node => node.dataset.id && !previousIds.has(node.dataset.id));
+    if (added.length === 0 || added.length > 3) return;
+    for (const row of added) {
+      row.classList.add('is-entering');
+      const cleanup = () => row.classList.remove('is-entering');
+      row.addEventListener('animationend', cleanup, { once: true });
+      window.setTimeout(cleanup, 700);
+    }
+    added[0].scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  private animateSidebarRowLeave(row: HTMLElement): Promise<void> {
+    if (this.prefersReducedMotion() || !row.isConnected) return Promise.resolve();
+    const height = row.offsetHeight;
+    row.style.height = `${height}px`;
+    void row.offsetHeight;
+    row.classList.add('is-leaving');
+    return new Promise((resolve) => {
+      window.setTimeout(resolve, 165);
+    });
+  }
+
+  private removePopoverWithMotion(el: HTMLElement, immediate = false) {
+    el.id = '';
+    if (immediate || this.prefersReducedMotion() || !el.isConnected) {
+      el.remove();
+      return;
+    }
+    el.classList.add('is-leaving');
+    const finish = () => { if (el.isConnected) el.remove(); };
+    el.addEventListener('animationend', finish, { once: true });
+    window.setTimeout(finish, 160);
+  }
+
+  private setCountText(el: HTMLElement | null, next: string) {
+    if (!el) return;
+    const prev = el.textContent ?? '';
+    const ready = this.dataServicesReady && el.dataset.countReady === '1';
+    el.textContent = next;
+    if (this.dataServicesReady) el.dataset.countReady = '1';
+    if (!ready || prev === next || !next || this.prefersReducedMotion()) return;
+    el.classList.remove('is-bumping');
+    void el.offsetWidth;
+    el.classList.add('is-bumping');
+    const clear = () => el.classList.remove('is-bumping');
+    el.addEventListener('animationend', clear, { once: true });
+    window.setTimeout(clear, 240);
+  }
+
+  private closeCreateCard(immediate = false) {
+    const cleanup = this.createCardCleanup;
+    this.createCardCleanup = null;
+    this.createCardKind = null;
+    if (cleanup) {
+      cleanup(immediate);
+    } else {
+      document.getElementById('things-create-card')?.remove();
+    }
   }
 
   private showCreateCard(element: HTMLElement, kind: 'project' | 'area' | 'tag', anchor: HTMLElement) {
-    this.closeCreateCard();
+    this.closeCreateCard(true);
+    this.closeTagPalette(true);
+    this.createCardKind = kind;
 
     const meta = {
       project: { title: '新建项目', placeholder: '项目名称' },
@@ -2387,12 +2799,13 @@ export default class ThingsPlugin extends Plugin {
     card.innerHTML = `
       <div class="things-create-card__title"></div>
       <input type="text" class="things-create-card__field" />
-      <button class="things-create-card__ok">创建</button>
+      <button type="button" class="things-create-card__ok">创建</button>
     `;
     const cardTitle = card.querySelector<HTMLElement>('.things-create-card__title');
     if (cardTitle) cardTitle.textContent = meta.title;
     const input = card.querySelector<HTMLInputElement>('input')!;
     input.placeholder = meta.placeholder;
+    const okBtn = card.querySelector<HTMLButtonElement>('.things-create-card__ok')!;
 
     let select: HTMLSelectElement | null = null;
     if (kind === 'project') {
@@ -2409,62 +2822,95 @@ export default class ThingsPlugin extends Plugin {
         option.textContent = String(area.name || '');
         select.appendChild(option);
       }
-      card.querySelector('.things-create-card__ok')?.before(select);
+      okBtn.before(select);
     }
     document.body.appendChild(card);
 
-    // 定位：侧边栏右缘外 10px，纵向贴近加号按钮，超出视口时收回
+    // 定位：侧边栏右缘外 10px（右侧超出视口时翻到左缘外），纵向贴近加号按钮
     const dockRect = element.getBoundingClientRect();
     const anchorRect = anchor.getBoundingClientRect();
+    const cardW = card.offsetWidth || 252;
     const cardH = card.offsetHeight;
+    let left = dockRect.right + 10;
+    if (left + cardW > window.innerWidth - 8) {
+      left = Math.max(8, dockRect.left - cardW - 10);
+    }
     let top = anchorRect.top - 4;
     if (top + cardH > window.innerHeight - 8) top = window.innerHeight - cardH - 8;
-    card.style.left = `${dockRect.right + 10}px`;
+    card.style.left = `${left}px`;
     card.style.top = `${Math.max(8, top)}px`;
 
     input.focus();
 
-    const close = () => {
-      card.remove();
-      document.removeEventListener('mousedown', onOutside);
-    };
+    let submitting = false;
     const onOutside = (e: MouseEvent) => {
-      if (!card.contains(e.target as HTMLElement)) close();
+      if (!card.contains(e.target as HTMLElement)) this.closeCreateCard();
     };
-    const submit = async () => {
-      const name = input.value.trim();
-      if (!name) { input.focus(); return; }
-      if (kind === 'project') {
-        await this.store.projects.createProject({ name, areaId: select?.value || undefined });
-        showMessage(`项目已创建: ${name}`);
-      } else if (kind === 'area') {
-        await this.store.areas.createArea({ name });
-        showMessage(`区域已创建: ${name}`);
-      } else {
-        await this.store.tags.createTag({ name, color: nextTagColor(this.store.tags.count) });
-        showMessage(`标签已创建: ${name}`);
-      }
-      close();
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') this.closeCreateCard();
+    };
+    const timer = window.setTimeout(() => {
+      if (!card.isConnected) return;
+      document.addEventListener('mousedown', onOutside);
+      document.addEventListener('keydown', onGlobalKey);
+    }, 0);
+    this.createCardCleanup = (immediate = false) => {
+      window.clearTimeout(timer);
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onGlobalKey);
+      this.removePopoverWithMotion(card, immediate);
     };
 
-    card.querySelector('.things-create-card__ok')!.addEventListener('click', submit);
+    const submit = async () => {
+      if (submitting) return;
+      const name = input.value.trim();
+      if (!name) { input.focus(); return; }
+      submitting = true;
+      const selectedAreaId = select?.value || undefined;
+      // BaseStore.add 同步发布乐观更新：先立即关闭卡片并给出反馈，再在后台等待落盘
+      const write = kind === 'project'
+        ? this.store.projects.createProject({ name, areaId: selectedAreaId })
+        : kind === 'area'
+          ? this.store.areas.createArea({ name })
+          : this.store.tags.createTag({ name, color: nextTagColor(this.store.tags.count) });
+      this.closeCreateCard();
+      showMessage(`${kind === 'project' ? '项目' : kind === 'area' ? '区域' : '标签'}已创建: ${name}`);
+      try {
+        await write;
+      } catch (error) {
+        console.error('[Things] Create sidebar entity failed:', error);
+        showMessage('创建保存失败，已自动回滚，请稍后重试', 5000, 'error');
+      }
+    };
+
+    okBtn.addEventListener('click', submit);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') submit();
-      if (e.key === 'Escape') close();
+      e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); void submit(); }
+      if (e.key === 'Escape') this.closeCreateCard();
     });
-    // 延迟挂外部监听，避免本次加号点击立即关掉卡片
-    setTimeout(() => document.addEventListener('mousedown', onOutside), 0);
   }
 
   /**
-   * 标签直接操作：点色点弹调色板 / 双击名称内联改名 / 按住拖动排序 / × 删除
+   * 标签直接操作：点色点弹调色板 / 悬停 ✎ 内联改名 / 按住拖动排序 / × 弹窗确认删除
    */
-  private closeTagPalette() {
-    document.getElementById('things-palette-pop')?.remove();
+  private closeTagPalette(immediate = false) {
+    const cleanup = this.tagPaletteCleanup;
+    this.tagPaletteCleanup = null;
+    this.tagPaletteTagId = null;
+    if (cleanup) {
+      cleanup(immediate);
+    } else {
+      document.getElementById('things-palette-pop')?.remove();
+    }
   }
 
   private showTagPalette(row: HTMLElement, tagId: string) {
-    this.closeTagPalette();
+    this.closeCreateCard(true);
+    this.closeTagPalette(true);
+    this.tagPaletteTagId = tagId;
     const pop = document.createElement('div');
     pop.className = 'things-palette-pop';
     pop.id = 'things-palette-pop';
@@ -2473,31 +2919,54 @@ export default class ThingsPlugin extends Plugin {
       `<span class="things-palette-pop__swatch things-palette-pop__none" data-color="" title="无颜色"></span>`;
     document.body.appendChild(pop);
 
-    // 定位：行右侧，纵向居中于该行，超出视口时收回
+    // 定位：行右侧，纵向居中于该行，超出视口时自动收回
     const rect = row.getBoundingClientRect();
+    const popW = pop.offsetWidth || 136;
     const popH = pop.offsetHeight;
+    let left = rect.right + 10;
+    if (left + popW > window.innerWidth - 8) {
+      left = Math.max(8, rect.left - popW - 10);
+    }
     let top = rect.top + rect.height / 2 - popH / 2;
     top = Math.max(8, Math.min(top, window.innerHeight - popH - 8));
-    pop.style.left = `${rect.right + 10}px`;
+    pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
 
-    pop.addEventListener('click', (e) => {
+    const onOutside = (e: MouseEvent) => {
+      if (!pop.contains(e.target as HTMLElement)) this.closeTagPalette();
+    };
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') this.closeTagPalette();
+    };
+    const timer = window.setTimeout(() => {
+      if (!pop.isConnected) return;
+      document.addEventListener('mousedown', onOutside);
+      document.addEventListener('keydown', onGlobalKey);
+    }, 0);
+    this.tagPaletteCleanup = (immediate = false) => {
+      window.clearTimeout(timer);
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onGlobalKey);
+      this.removePopoverWithMotion(pop, immediate);
+    };
+
+    pop.addEventListener('click', async (e) => {
       const swatch = (e.target as HTMLElement).closest('.things-palette-pop__swatch') as HTMLElement | null;
       if (!swatch) return;
-      this.store.tags.updateTag(tagId, { color: swatch.dataset.color || undefined });
+      const nextColor = swatch.dataset.color || undefined;
       this.closeTagPalette();
-    });
-    const onOutside = (e: MouseEvent) => {
-      if (!pop.contains(e.target as HTMLElement)) {
-        this.closeTagPalette();
-        document.removeEventListener('mousedown', onOutside);
+      try {
+        await this.store.tags.updateTag(tagId, { color: nextColor });
+      } catch (error) {
+        console.error('[Things] Failed to update tag color:', error);
+        showMessage('标签颜色保存失败，请重试', 4000, 'error');
       }
-    };
-    setTimeout(() => document.addEventListener('mousedown', onOutside), 0);
+    });
   }
 
-  // 双击名称 → 原地变输入框（Enter/失焦保存，Esc 取消）。区域/项目/标签行通用
+  // 悬停 ✎ → 原地变输入框（Enter/失焦保存，Esc 取消）。区域/项目/标签行通用
   private startRowRename(element: HTMLElement, row: HTMLElement, id: string, kind: 'area' | 'project' | 'tag') {
+    this.activeRenameCleanup?.();
     const label = row.querySelector('.things-nav-row__name');
     const current = kind === 'area' ? this.store.areas.get(id)?.name
       : kind === 'project' ? this.store.projects.get(id)?.name
@@ -2512,85 +2981,166 @@ export default class ThingsPlugin extends Plugin {
     input.focus();
     input.select();
 
+    const restoreSection = () => {
+      if (kind === 'area') this.renderAreas(element, true);
+      else if (kind === 'project') this.renderProjects(element, true);
+      else this.renderTags(element, true);
+      this.restoreDockActiveState(element);
+    };
+
     let done = false;
+    const onOutside = (e: MouseEvent) => {
+      if (e.target === input || input.contains(e.target as Node)) return;
+      void finish(true);
+    };
+    const outsideTimer = window.setTimeout(() => {
+      if (!done && input.isConnected) {
+        document.addEventListener('mousedown', onOutside, true);
+      }
+    }, 0);
+    const cleanup = () => {
+      window.clearTimeout(outsideTimer);
+      document.removeEventListener('mousedown', onOutside, true);
+      if (this.activeRenameCleanup === cleanup) this.activeRenameCleanup = null;
+    };
+    this.activeRenameCleanup = cleanup;
+
     const finish = async (save: boolean) => {
       if (done) return;
       done = true;
+      cleanup();
       const name = input.value.trim();
       if (save && name && name !== current) {
-        if (kind === 'area') await this.store.areas.updateArea(id, { name });
-        else if (kind === 'project') await this.store.projects.updateProject(id, { name });
-        else await this.store.tags.updateTag(id, { name });
-        // store 事件会触发对应节重渲染
+        // 先还原普通节点，让随后的 store 事件可正常重渲染该分组
+        restoreSection();
+        try {
+          if (kind === 'area') await this.store.areas.updateArea(id, { name });
+          else if (kind === 'project') await this.store.projects.updateProject(id, { name });
+          else await this.store.tags.updateTag(id, { name });
+          // store 事件会触发对应节重渲染
+        } catch (error) {
+          console.error('[Things] Rename sidebar entity failed:', error);
+          showMessage('重命名失败，请重试', 4000, 'error');
+          restoreSection();
+        }
       } else {
-        if (kind === 'area') this.renderAreas(element);
-        else if (kind === 'project') this.renderProjects(element);
-        else this.renderTags(element);
+        restoreSection();
       }
     };
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      if (e.key === 'Enter') finish(true);
-      if (e.key === 'Escape') finish(false);
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); void finish(true); }
+      if (e.key === 'Escape') { e.preventDefault(); void finish(false); }
     });
-    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('blur', () => { void finish(true); });
   }
 
-  // 行尾 × 删除：首次点击变"确认"，2.5 秒自动撤防；再点才真删。区域/项目/标签行通用
+  private escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // 行尾 × 删除：弹出思源原生确认框并说明影响范围，避免行内短暂提示闪现即消失
   private bindRowDelete(row: HTMLElement, id: string, kind: 'area' | 'project' | 'tag') {
-    row.querySelector('.things-nav-row__del')?.addEventListener('click', (e) => {
+    const btn = row.querySelector('.things-nav-row__del');
+    if (!btn) return;
+    btn.addEventListener('mousedown', (e) => {
       e.stopPropagation();
-      const btn = e.currentTarget as HTMLElement;
-      if (btn.dataset.confirm) {
-        if (kind === 'area') this.deleteAreaFromSidebar(id);
-        else if (kind === 'project') this.deleteProjectFromSidebar(id);
-        else this.deleteTag(id);
+      e.preventDefault();
+    });
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (this.deletingEntityIds.has(id)) return;
+
+      let title = '';
+      let body = '';
+      if (kind === 'project') {
+        const project = this.store.projects.get(id);
+        if (!project) return;
+        const taskCount = this.store.tasks.getProjectTasks(id).filter(t => !t.parentId).length;
+        title = '删除项目';
+        body = `确定删除项目「${this.escapeHtml(project.name)}」吗？` +
+          (taskCount > 0 ? `<br><br>项目内的 ${taskCount} 个任务将移回收件箱，任务数据不会丢失。` : '');
+      } else if (kind === 'area') {
+        const area = this.store.areas.get(id);
+        if (!area) return;
+        const projectCount = this.store.projects.getAreaProjects(id).length;
+        const taskCount = this.store.tasks.getAll().filter(t => !t.parentId && t.areaId === id).length;
+        const impacts: string[] = [];
+        if (projectCount > 0) impacts.push(`${projectCount} 个项目`);
+        if (taskCount > 0) impacts.push(`${taskCount} 个直属任务`);
+        title = '删除区域';
+        body = `确定删除区域「${this.escapeHtml(area.name)}」吗？` +
+          (impacts.length ? `<br><br>区域内的 ${impacts.join('和 ')} 将解除区域归属，数据都会保留。` : '');
       } else {
-        btn.dataset.confirm = '1';
-        btn.textContent = '确认';
-        btn.classList.add('is-arming');
-        setTimeout(() => {
-          if (btn.isConnected) {
-            delete btn.dataset.confirm;
-            btn.textContent = '×';
-            btn.classList.remove('is-arming');
-          }
-        }, 2500);
+        const tag = this.store.tags.get(id);
+        if (!tag) return;
+        const taskCount = this.store.tasks.getAll().filter(t => !t.parentId && t.tags.includes(id)).length;
+        const childCount = this.store.tags.getChildTags(id).length;
+        const impacts: string[] = [];
+        if (taskCount > 0) impacts.push(`将从 ${taskCount} 个任务中移除该标签`);
+        if (childCount > 0) impacts.push(`${childCount} 个子标签将提升为顶级标签`);
+        title = '删除标签';
+        body = `确定删除标签「${this.escapeHtml(tag.name)}」吗？` +
+          (impacts.length ? `<br><br>${impacts.join('，')}。` : '');
       }
+
+      siyuanConfirm(title, body, async (confirmDialog) => {
+        confirmDialog?.destroy?.();
+        if (this.deletingEntityIds.has(id)) return;
+        this.deletingEntityIds.add(id);
+        try {
+          await this.animateSidebarRowLeave(row);
+          if (kind === 'area') await this.deleteAreaFromSidebar(id);
+          else if (kind === 'project') await this.deleteProjectFromSidebar(id);
+          else await this.deleteTag(id);
+        } catch (error) {
+          console.error('[Things] Delete sidebar entity failed:', error);
+          showMessage('删除保存失败，已恢复原数据，请稍后重试', 5000, 'error');
+        } finally {
+          this.deletingEntityIds.delete(id);
+        }
+      });
     });
   }
 
   private async deleteAreaFromSidebar(id: string) {
-    // 级联：区域内项目、直挂区域的任务解除归属（数据保留）
-    for (const p of this.store.projects.getAreaProjects(id)) {
-      await this.store.projects.updateProject(p.id, { areaId: undefined });
+    // 同帧触发项目解绑、任务解绑与区域删除的乐观更新，底层合并为单次多集合原子事务落盘
+    const write = this.store.deleteAreaCascade(id);
+    if (this.currentThingsView === 'area' && this.currentThingsViewId === id) {
+      void this.openThingsTab('areas');
+      if (this.dockElement) this.setActive(this.dockElement, 'areas');
     }
-    for (const t of this.store.tasks.getAll()) {
-      if (t.areaId === id) {
-        await this.store.tasks.updateTask(t.id, { areaId: undefined });
-      }
-    }
-    await this.store.areas.delete(id);
     showMessage('区域已删除');
+    await write;
   }
 
   private async deleteProjectFromSidebar(id: string) {
-    // 项目内任务清除 projectId（回归收件箱）
-    for (const t of this.store.tasks.getProjectTasks(id)) {
-      await this.store.tasks.updateTask(t.id, { projectId: undefined });
+    // 同帧触发任务解绑与项目删除的乐观更新，底层合并为单次多集合原子事务落盘
+    const write = this.store.deleteProjectCascade(id);
+    if (this.currentThingsView === 'project' && this.currentThingsViewId === id) {
+      void this.openThingsTab('projects');
+      if (this.dockElement) this.setActive(this.dockElement, 'projects');
     }
-    await this.store.projects.delete(id);
     showMessage('项目已删除');
+    await write;
   }
 
   private async deleteTag(tagId: string) {
-    // TagStore 在数据层统一清理所有任务引用，任何删除入口都不会留下失效标签 ID。
-    await this.store.tags.delete(tagId);
-    showMessage('标签已删除');
-    // 若当前停留在该标签视图，导航离开
-    if (this.dockElement) {
-      this.renderTags(this.dockElement);
+    // 同帧触发任务引用清理、子标签提升与标签删除的乐观更新，底层合并为单次多集合原子事务落盘
+    const tagWrite = this.store.deleteTagCascade(tagId);
+    if (this.currentThingsView === 'tag' && this.currentThingsViewId === tagId) {
+      void this.openThingsTab('tags');
+      if (this.dockElement) this.setActive(this.dockElement, 'tags');
     }
+    showMessage('标签已删除');
+    await tagWrite;
   }
 
   /**
@@ -2635,9 +3185,92 @@ export default class ThingsPlugin extends Plugin {
     };
 
     element.querySelectorAll('[data-count]').forEach(el => {
-      const view = (el as HTMLElement).dataset.count;
+      const node = el as HTMLElement;
+      const view = node.dataset.count;
       const count = counts[view] || 0;
-      el.textContent = count > 0 ? String(count) : '';
+      this.setCountText(node, count > 0 ? String(count) : '');
+    });
+
+    this.updateEntityIndicators(element);
+  }
+
+  /**
+   * 同步侧边栏项目迷你进度环与项目/区域/标签的未完成任务计数
+   */
+  private updateEntityIndicators(element: HTMLElement) {
+    const NAV_RING_CIRCUMFERENCE = 2 * Math.PI * 5.8;
+    const allTasks = this.store.tasks.getAll();
+    const projectAreaMap = new Map<string, string>();
+    for (const project of this.store.projects.getAll()) {
+      if (project.areaId) projectAreaMap.set(project.id, project.areaId);
+    }
+
+    const projectStats = new Map<string, { todo: number; done: number; total: number }>();
+    const areaTodoCounts = new Map<string, number>();
+    const tagTodoCounts = new Map<string, number>();
+
+    for (const task of allTasks) {
+      if (task.parentId || task.status === 'canceled') continue;
+
+      if (task.projectId) {
+        let stat = projectStats.get(task.projectId);
+        if (!stat) {
+          stat = { todo: 0, done: 0, total: 0 };
+          projectStats.set(task.projectId, stat);
+        }
+        stat.total += 1;
+        if (task.status === 'done') stat.done += 1;
+        else stat.todo += 1;
+      }
+
+      if (task.status === 'todo') {
+        const resolvedAreaId = task.projectId ? projectAreaMap.get(task.projectId) : task.areaId;
+        if (resolvedAreaId) {
+          areaTodoCounts.set(resolvedAreaId, (areaTodoCounts.get(resolvedAreaId) || 0) + 1);
+        }
+        for (const tagId of task.tags || []) {
+          tagTodoCounts.set(tagId, (tagTodoCounts.get(tagId) || 0) + 1);
+        }
+      }
+    }
+
+    element.querySelectorAll<HTMLElement>('#things-projects .things-nav-row').forEach(row => {
+      const id = row.dataset.id;
+      if (!id) return;
+      const stat = projectStats.get(id) || { todo: 0, done: 0, total: 0 };
+      const countEl = row.querySelector<HTMLElement>('.things-nav-row__count');
+      this.setCountText(countEl, stat.todo > 0 ? String(stat.todo) : '');
+
+      const ringEl = row.querySelector<HTMLElement>('.things-nav-ring');
+      const arcEl = row.querySelector<SVGCircleElement>('.things-nav-ring__arc');
+      const isComplete = stat.total > 0 && stat.done === stat.total;
+      const hasProgress = stat.total > 0 && stat.done > 0;
+      if (ringEl) {
+        ringEl.classList.toggle('has-progress', hasProgress);
+        ringEl.classList.toggle('is-complete', isComplete);
+      }
+      if (arcEl) {
+        const offset = hasProgress
+          ? NAV_RING_CIRCUMFERENCE * (1 - stat.done / stat.total)
+          : NAV_RING_CIRCUMFERENCE;
+        arcEl.style.strokeDashoffset = offset.toFixed(3);
+      }
+    });
+
+    element.querySelectorAll<HTMLElement>('#things-areas .things-nav-row').forEach(row => {
+      const id = row.dataset.id;
+      if (!id) return;
+      const count = areaTodoCounts.get(id) || 0;
+      const countEl = row.querySelector<HTMLElement>('.things-nav-row__count');
+      this.setCountText(countEl, count > 0 ? String(count) : '');
+    });
+
+    element.querySelectorAll<HTMLElement>('#things-tags .things-nav-row').forEach(row => {
+      const id = row.dataset.id;
+      if (!id) return;
+      const count = tagTodoCounts.get(id) || 0;
+      const countEl = row.querySelector<HTMLElement>('.things-nav-row__count');
+      this.setCountText(countEl, count > 0 ? String(count) : '');
     });
   }
 
@@ -2885,21 +3518,32 @@ export default class ThingsPlugin extends Plugin {
 
     setTimeout(() => input?.focus(), 100);
 
+    let submitting = false;
     const handleAdd = async () => {
+      if (submitting) return;
       const title = input.value.trim();
-      if (title) {
+      if (!title) return;
+      submitting = true;
+      addBtn.disabled = true;
+      try {
         await this.store.tasks.createTask({ title });
         showMessage(`任务已添加: ${title}`);
         dialog.destroy();
         if (this.dockElement) {
           this.updateCounts(this.dockElement);
         }
+      } catch (error) {
+        console.error("[Things] Quick add task failed:", error);
+        showMessage(`添加任务失败：${(error as Error).message}`, 5000, "error");
+        submitting = false;
+        addBtn.disabled = false;
       }
     };
 
-    addBtn.addEventListener("click", handleAdd);
+    addBtn.addEventListener("click", () => { void handleAdd(); });
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") handleAdd();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); void handleAdd(); }
       if (e.key === "Escape") dialog.destroy();
     });
     cancelBtn.addEventListener("click", () => dialog.destroy());
@@ -3398,6 +4042,167 @@ export default class ThingsPlugin extends Plugin {
       if (githubUpdateSection) updatesSection.appendChild(githubUpdateSection);
       updatesSection.appendChild(syncSection);
 
+      const agentSection = document.createElement('section');
+      agentSection.className = 'things-settings__section';
+      const agentTitle = document.createElement('div');
+      agentTitle.className = 'things-settings__category-title';
+      agentTitle.textContent = '外部智能体（Codex / MCP / Skill）';
+      const agentDesc = document.createElement('p');
+      agentDesc.className = 'things-settings__section-desc';
+      agentDesc.textContent = '允许 Codex、Claude Code 等外部智能体直接帮你查、建、改、完成 Things 任务（不含删除），写入后自动实时刷新界面。';
+      const agentStatus = document.createElement('p');
+      agentStatus.className = 'things-settings__section-desc';
+      agentStatus.textContent = '正在检测内核接口状态…';
+
+      const pluginName = this.name || 'siyuan-things';
+      const baseUrl = agentBaseUrl(window.location.origin);
+      const readApiToken = (): string => {
+        const token = (window as any)?.siyuan?.config?.api?.token;
+        return typeof token === 'string' ? token.trim() : '';
+      };
+      const copyWithFeedback = async (text: string, feedback: string) => {
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          showMessage(feedback, 5000);
+        } catch (error) {
+          showMessage(`复制失败：${(error as Error).message}`, 5000, 'error');
+        }
+      };
+
+      const stripControl = (s: string) => s.replace(/[\r\n\0]/g, '');
+      const shQuote = (s: string) => `'${stripControl(s).replace(/'/g, "'\\''")}'`;
+      const isNonLoopbackHttp = (() => {
+        try {
+          const parsed = new URL(baseUrl);
+          return parsed.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(parsed.hostname.toLowerCase());
+        } catch {
+          return false;
+        }
+      })();
+      if (isNonLoopbackHttp) {
+        agentDesc.textContent += '（注意：当前地址为非本机 HTTP，远程使用请改用 HTTPS 以保护 API Token。）';
+      }
+
+      const oneClickCopyRow = document.createElement('div');
+      oneClickCopyRow.className = 'things-settings__feature-row';
+      const oneClickCopyInfo = document.createElement('div');
+      oneClickCopyInfo.className = 'things-settings__feature-copy';
+      const oneClickTitle = document.createElement('h4');
+      oneClickTitle.className = 'things-settings__data-heading';
+      oneClickTitle.textContent = '一键安装 Codex Skill + MCP';
+      const oneClickDesc = document.createElement('p');
+      oneClickDesc.className = 'things-settings__section-desc';
+      oneClickDesc.textContent = '复制命令后在终端运行，即可安装 Skill 并更新 Codex 的 Things MCP 配置。命令自动包含当前思源 API Token，请勿分享。';
+      oneClickCopyInfo.append(oneClickTitle, oneClickDesc);
+
+      const oneClickActions = document.createElement('div');
+      oneClickActions.className = 'things-settings__inline-actions';
+      const copyWinBtn = document.createElement('button');
+      copyWinBtn.type = 'button';
+      copyWinBtn.className = 'things-settings__action-button things-settings__action-button--primary';
+      copyWinBtn.textContent = '复制 Windows 命令';
+      copyWinBtn.addEventListener('click', async () => {
+        let token = readApiToken();
+        if (!token) {
+          try {
+            const response = await fetch('/api/system/getConf', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+            });
+            const value = response.ok && (await response.json())?.data?.conf?.api?.token;
+            if (typeof value === 'string') token = value.trim();
+          } catch { /* PowerShell prompts if the host cannot supply a token. */ }
+        }
+        await copyWithFeedback(windowsInstallCommand(baseUrl, pluginName, token), token
+          ? '命令已复制，直接在 PowerShell 运行即可。含 API Token，请勿分享'
+          : '未能自动读取 Token，运行命令后请按提示输入思源 API Token');
+      });
+      const copyUnixBtn = document.createElement('button');
+      copyUnixBtn.type = 'button';
+      copyUnixBtn.className = 'things-settings__action-button';
+      copyUnixBtn.textContent = '复制 macOS/Linux 命令';
+      copyUnixBtn.addEventListener('click', () => {
+        const token = readApiToken();
+        const usedToken = token || '<你的思源API_Token>';
+        const installUrl = `${baseUrl}/plugin/private/${pluginName}/install.sh`;
+        const cmd = `curl -fsSL -H ${shQuote(`Authorization: Token ${usedToken}`)} ${shQuote(installUrl)} | bash -s -- ${shQuote(baseUrl)} ${shQuote(usedToken)}`;
+        void copyWithFeedback(cmd, token ? 'macOS/Linux 安装命令已复制，含 API Token，请勿分享' : '请将命令中的占位符替换为思源 API Token');
+      });
+      oneClickActions.append(copyWinBtn, copyUnixBtn);
+      oneClickCopyRow.append(oneClickCopyInfo, oneClickActions);
+
+      const manualRow = document.createElement('div');
+      manualRow.className = 'things-settings__feature-row';
+      const manualInfo = document.createElement('div');
+      manualInfo.className = 'things-settings__feature-copy';
+      const manualTitle = document.createElement('h4');
+      manualTitle.className = 'things-settings__data-heading';
+      manualTitle.textContent = '手动配置与离线导出';
+      const manualDesc = document.createElement('p');
+      manualDesc.className = 'things-settings__section-desc';
+      manualDesc.textContent = `MCP 地址：${baseUrl}/plugin/private/${pluginName}/mcp（需携带思源 API Token）`;
+      manualInfo.append(manualTitle, manualDesc);
+
+      const manualActions = document.createElement('div');
+      manualActions.className = 'things-settings__inline-actions';
+      const copyTomlBtn = document.createElement('button');
+      copyTomlBtn.type = 'button';
+      copyTomlBtn.className = 'things-settings__action-button';
+      copyTomlBtn.textContent = '复制 MCP 配置';
+      copyTomlBtn.addEventListener('click', () => {
+        const token = readApiToken();
+        const escToml = (v: string) => stripControl(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const usedToken = escToml(token || '<你的思源API_Token>');
+        const safeUrl = escToml(`${baseUrl}/plugin/private/${pluginName}/mcp`);
+        const toml = `[mcp_servers.siyuan-things]\nurl = "${safeUrl}"\nhttp_headers = { Authorization = "Token ${usedToken}" }\n`;
+        void copyWithFeedback(toml, token ? 'MCP 配置已复制，含 API Token，请勿分享' : '请将配置中的占位符替换为思源 API Token');
+      });
+      const downloadSkillBtn = document.createElement('button');
+      downloadSkillBtn.type = 'button';
+      downloadSkillBtn.className = 'things-settings__action-button';
+      downloadSkillBtn.textContent = '下载 SKILL.md';
+      downloadSkillBtn.addEventListener('click', () => {
+        const blob = new Blob([CODEX_SKILL_MARKDOWN], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'SKILL.md';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        showMessage('已下载 SKILL.md');
+      });
+      manualActions.append(copyTomlBtn, downloadSkillBtn);
+      manualRow.append(manualInfo, manualActions);
+
+      agentSection.append(agentTitle, agentDesc, agentStatus, oneClickCopyRow, manualRow);
+      void (async () => {
+        try {
+          const call = this.kernel?.rpc?.call?.getAgentStatus;
+          if (!call) {
+            agentStatus.textContent = '当前环境未检测到内核插件运行；请确认思源版本 ≥ 3.8.8 并重启思源后生效。';
+            return;
+          }
+          const info = await call();
+          const modeLabel = info?.storage?.mode === 'database' ? '原生数据库' : '本地文件';
+          const capCount = Array.isArray(info?.registeredCapabilities) ? info.registeredCapabilities.length : 0;
+          agentStatus.textContent = `状态：运行中（${modeLabel}，已开放 8 个外部工具${capCount ? `，思源内置 Agent 已注册 ${capCount} 项能力` : ''}）。`;
+        } catch {
+          agentStatus.textContent = '内核插件尚未就绪；如刚更新插件，请重启思源笔记使新版内核生效。';
+        }
+      })();
+
       const supportSection = document.createElement('section');
       supportSection.className = 'things-settings__section';
       const supportTitle = document.createElement('div');
@@ -3507,18 +4312,25 @@ export default class ThingsPlugin extends Plugin {
       footerActions.append(generalActions, aiView.authActions, aiView.apiActions, updatesActions, closeButton);
       footer.append(version, footerActions);
 
+      const changelogSection = document.createElement('section');
+      changelogSection.className = 'things-settings__section things-settings__changelog b3-typography';
       const categories = [
         { key: 'general', title: '通用设置', panel: generalSection, actions: generalActions },
         { key: 'auth', title: '账号授权', panel: aiView.authPanel, actions: aiView.authActions },
         { key: 'api', title: 'API 设置', panel: aiView.apiPanel, actions: aiView.apiActions },
+        { key: 'agent', title: '外部智能体', panel: agentSection },
         { key: 'updates', title: '同步与更新', panel: updatesSection, actions: updatesActions },
+        { key: 'changelog', title: '更新日志', panel: changelogSection },
         { key: 'data', title: '数据管理', panel: maintenanceSection },
         { key: 'support', title: '支持与反馈', panel: supportSection },
       ];
       const buttons: HTMLButtonElement[] = [];
       const selectCategory = (key: string) => {
         this.settingsCategory = key;
-        closeButton.hidden = key !== 'data' && key !== 'support';
+        closeButton.hidden = !!categories.find(category => category.key === key)?.actions;
+        if (key === 'changelog' && !changelogSection.hasChildNodes()) {
+          changelogSection.innerHTML = renderMarkdown(__PLUGIN_CHANGELOG__);
+        }
         categories.forEach((category, index) => {
           const selected = category.key === key;
           category.panel.hidden = !selected;

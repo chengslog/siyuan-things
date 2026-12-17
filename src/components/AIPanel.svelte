@@ -18,13 +18,14 @@
   };
 
   const dispatch = createEventDispatcher();
+  let chatScrolled = false;
 </script>
 
 <!-- 右侧常驻 AI 面板（全屏模式 ≥1200px） -->
 <div class="ai-panel">
   <div class="ai-panel__inner">
     <!-- 头部 -->
-    <div class="ai-panel__header">
+    <div class="ai-panel__header" class:is-scrolled={chatScrolled}>
       <div class="ai-panel__header-icon">
         <Icon name="iconThingsSparkles" size={16} color="#ffffff" />
       </div>
@@ -47,6 +48,7 @@
         {currentView}
         {currentViewId}
         {aiConfig}
+        on:scrollstate={(event) => { chatScrolled = !!event.detail?.scrolled; }}
       />
     </div>
   </div>
@@ -59,11 +61,9 @@
     border-radius: var(--b3-border-radius-b, 12px);
     // 右上角由思源标签宿主裁切，避免两层圆角抗锯齿叠加。
     border-top-right-radius: 0;
-    border: 1px solid var(--b3-border-color);
+    border: 1px solid var(--things-border);
     background: var(--b3-theme-background);
-    box-shadow:
-      0 1px 2px rgba(15, 23, 42, 0.06),
-      0 8px 24px rgba(15, 23, 42, 0.08);
+    box-shadow: var(--things-shadow-shell);
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -81,16 +81,25 @@
     &__header {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 32px 24px 18px;
+      gap: 11px;
+      min-height: var(--things-panel-header-row);
+      box-sizing: content-box;
+      padding: var(--things-panel-header-top) clamp(16px, 2.2vw, 24px) 12px;
+      border-bottom: 1px solid transparent;
+      transition: border-color var(--things-transition-fast);
       flex-shrink: 0;
+
+      &.is-scrolled {
+        border-bottom-color: var(--things-border-subtle);
+      }
     }
 
     &__header-icon {
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      background: linear-gradient(135deg, #4a8af4, #6c5ce7);
+      width: 32px;
+      height: 32px;
+      border-radius: var(--things-radius-sm);
+      background: linear-gradient(135deg, var(--things-accent), #6c5ce7);
+      box-shadow: 0 4px 12px color-mix(in srgb, var(--things-accent) 26%, transparent);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -103,25 +112,27 @@
     }
 
     &__title {
-      font-size: 20px;
-      font-weight: 600;
+      font-size: 16.5px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
       color: var(--b3-theme-on-background);
-      line-height: 1.3;
+      line-height: 1.25;
     }
 
     &__subtitle {
-      margin-top: 3px;
-      font-size: 12px;
+      margin-top: 2px;
+      font-size: 11.5px;
+      line-height: 1.3;
       color: var(--b3-theme-on-surface-light);
     }
 
     &__new-chat,
     &__minimize {
-      width: 28px;
-      height: 28px;
+      width: 30px;
+      height: 30px;
       padding: 0;
       border: none;
-      border-radius: 7px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       color: var(--b3-theme-on-surface-light);
       cursor: pointer;
@@ -129,16 +140,16 @@
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      transition: background 0.15s, color 0.15s;
+      transition: background-color var(--things-transition-fast), color var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
-        color: var(--b3-theme-on-surface);
+        background: var(--things-surface-hover);
+        color: var(--b3-theme-on-background);
       }
 
       &:focus-visible {
-        outline: 2px solid var(--b3-theme-primary);
-        outline-offset: 1px;
+        outline: none;
+        box-shadow: var(--things-focus-ring);
       }
     }
 

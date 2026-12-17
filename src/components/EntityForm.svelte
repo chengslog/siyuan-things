@@ -84,9 +84,10 @@
 
 <style lang="scss">
   .entity-form {
-    background: var(--b3-theme-surface);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);
-    border-radius: 16px;
+    background: var(--things-surface-elevated);
+    border: 1px solid var(--things-border);
+    box-shadow: var(--things-shadow-card);
+    border-radius: var(--things-radius-lg);
     padding: 16px 20px;
     margin: 8px 0;
     display: flex;
@@ -96,22 +97,26 @@
     &__title {
       font-size: 14px;
       font-weight: 600;
-      color: var(--b3-theme-on-surface);
+      color: var(--b3-theme-on-background);
     }
 
     &__input,
     &__select {
       width: 100%;
+      box-sizing: border-box;
+      font: inherit;
       font-size: 14px;
-      padding: 8px 10px;
-      border: 1px solid var(--b3-border-color);
-      border-radius: 8px;
+      padding: 8px 11px;
+      border: 1px solid var(--things-border);
+      border-radius: var(--things-radius-sm);
       outline: none;
       background: var(--b3-theme-background);
-      color: var(--b3-theme-on-surface);
+      color: var(--b3-theme-on-background);
+      transition: border-color var(--things-transition-fast), box-shadow var(--things-transition-fast);
 
       &:focus {
-        border-color: var(--b3-theme-primary);
+        border-color: var(--things-accent);
+        box-shadow: var(--things-focus-ring);
       }
     }
 
@@ -122,25 +127,29 @@
     }
 
     &__btn {
-      padding: 6px 16px;
+      padding: 7px 16px;
       border: none;
-      border-radius: 6px;
+      border-radius: var(--things-radius-sm);
       background: transparent;
       cursor: pointer;
+      font: inherit;
       font-size: 13px;
+      font-weight: 500;
       color: var(--b3-theme-on-surface);
+      transition: background-color var(--things-transition-fast), filter var(--things-transition-fast);
 
       &:hover {
-        background: var(--b3-theme-surface-light);
+        background: var(--things-surface-hover);
       }
 
       &--primary {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--things-accent);
+        color: var(--things-on-accent);
+        font-weight: 600;
 
         &:hover {
-          background: var(--b3-theme-primary);
-          opacity: 0.9;
+          background: var(--things-accent);
+          filter: brightness(1.06);
         }
       }
     }

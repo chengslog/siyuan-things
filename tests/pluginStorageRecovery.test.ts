@@ -174,6 +174,27 @@ test('opening the mobile data center dismisses overlays before native navigation
   assert.deepEqual(f.navigation.at(-1), { type: 'desktop', id: 'data-center' });
 });
 
+test('manual Things dock resize starts from the compact width and ignores other docks', () => {
+  const { plugin } = fixture();
+  const classes = new Set<string>();
+  const surface = { classList: { contains: (c: string) => classes.has(c), add: (c: string) => classes.add(c) },
+    getClientRects: () => [{}] };
+  const resize = { closest: () => null };
+  const host = { clientWidth: 232, style: { width: '354px' }, contains: (el: any) => el === surface };
+  plugin.dockElement = surface;
+  plugin.getRuntimeLayout = () => ({ leftDock: { layout: { element: host }, resizeElement: {
+    contains: (el: any) => el === resize,
+  } } });
+  plugin.handleDockResizeStart({ button: 0, target: { closest: () => true } });
+  assert.equal(host.style.width, '354px');
+  plugin.handleDockResizeStart({ button: 0, target: resize });
+  assert.equal(host.style.width, '232px');
+  assert.ok(classes.has('is-user-sized'));
+  host.style.width = '290px';
+  plugin.handleDockResizeStart({ button: 0, target: resize });
+  assert.equal(host.style.width, '290px');
+});
+
 test('narrow Things panes keep pinned navigation, but respect manual hiding and tiny windows', () => {
   const f = fixture();
   f.plugin.isMobileFrontend = false;
